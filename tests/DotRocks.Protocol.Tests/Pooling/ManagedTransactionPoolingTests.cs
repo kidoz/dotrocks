@@ -366,6 +366,52 @@ public sealed class ManagedTransactionPoolingTests
         }
     }
 
+    [Fact]
+    public async Task TransactionControlAnsweredWithAResultSet_RetiresTheConnection()
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = FakeStarRocksServer.Start(async stream =>
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            Assert.Equal(
+                "START TRANSACTION",
+                await FakeStarRocksServer
+                    .ReadCommandAndReplyResultSetAsync(stream, "1")
+                    .ConfigureAwait(true)
+            );
+            // No further command is sent on a session whose transaction state is unknown.
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], ct).ConfigureAwait(true));
+            closed.TrySetResult();
+        });
+        string connectionString = server.ConnectionString + ";Pooling=true;Maximum Pool Size=1";
+        DotRocksConnectionOptions options = DotRocksConnectionOptions.Parse(connectionString);
+        DotRocksConnectionPool pool = DotRocksConnectionPool.GetPool(options);
+        try
+        {
+            using var connection = new DotRocksConnection(connectionString);
+            await connection.OpenAsync(ct).ConfigureAwait(true);
+
+            DotRocksException exception = await Assert
+                .ThrowsAsync<DotRocksException>(() => connection.BeginTransactionAsync(ct).AsTask())
+                .ConfigureAwait(true);
+
+            Assert.Contains(
+                "result set for a transaction control command",
+                exception.Message,
+                StringComparison.OrdinalIgnoreCase
+            );
+            Assert.Equal(ConnectionState.Closed, connection.State);
+            Assert.Equal(0, pool.ActiveLeaseCount);
+            Assert.Equal(0, pool.IdleCount);
+            await closed.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(true);
+        }
+        finally
+        {
+            DotRocksConnectionPool.Clear(options);
+        }
+    }
+
     private static async Task<string?> ReadConnectionIdAsync(
         DotRocksConnection connection,
         CancellationToken cancellationToken

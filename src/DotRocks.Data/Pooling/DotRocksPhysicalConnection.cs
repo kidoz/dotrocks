@@ -373,8 +373,12 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
                 .ConfigureAwait(false);
             if (result.HasResultSet)
             {
+                // The server answered a control statement with rows, so the transaction state of
+                // the session is unknown. Retire the connection instead of leaving usable a
+                // session that may still hold an open transaction.
+                MarkBroken();
                 throw new DotRocksException(
-                    "StarRocks returned a result set for a transaction control command."
+                    "StarRocks returned a result set for a transaction control command, so the state of the transaction is unknown and the connection has been closed."
                 );
             }
 
