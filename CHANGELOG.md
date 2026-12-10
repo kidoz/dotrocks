@@ -8,6 +8,8 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-10
+
 ### Added
 - Support `HasData` seed data in migrations. The `InsertData`, `UpdateData`, and
   `DeleteData` operations of a migration failed with "DotRocks EF Core SaveChanges supports
@@ -824,7 +826,8 @@ version is derived from the release tag at publish time.
 - Stream Load refuses to forward credentials over a downgraded (HTTPS→HTTP) redirect.
 - NuGet vulnerability auditing and CodeQL analysis in CI.
 
-[Unreleased]: https://github.com/kidoz/dotrocks/compare/v1.7.0...HEAD
+[Unreleased]: https://github.com/kidoz/dotrocks/compare/v1.8.0...HEAD
+[1.8.0]: https://github.com/kidoz/dotrocks/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/kidoz/dotrocks/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/kidoz/dotrocks/compare/v1.6.1...v1.6.2
 [1.6.1]: https://github.com/kidoz/dotrocks/compare/v1.6.0...v1.6.1
