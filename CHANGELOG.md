@@ -8,6 +8,8 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-11
+
 ### Fixed
 - Load `DotRocks.Analyzers` and `DotRocks.Analyzers.CodeFixes` in the .NET 10 SDK. Their
   Roslyn 5.12.0 reference was newer than the .NET 10 compiler, which skipped the assemblies
@@ -832,7 +834,8 @@ version is derived from the release tag at publish time.
 - Stream Load refuses to forward credentials over a downgraded (HTTPS→HTTP) redirect.
 - NuGet vulnerability auditing and CodeQL analysis in CI.
 
-[Unreleased]: https://github.com/kidoz/dotrocks/compare/v1.8.0...HEAD
+[Unreleased]: https://github.com/kidoz/dotrocks/compare/v1.8.1...HEAD
+[1.8.1]: https://github.com/kidoz/dotrocks/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/kidoz/dotrocks/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/kidoz/dotrocks/compare/v1.6.2...v1.7.0
 [1.6.2]: https://github.com/kidoz/dotrocks/compare/v1.6.1...v1.6.2
