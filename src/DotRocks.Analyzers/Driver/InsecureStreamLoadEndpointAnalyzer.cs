@@ -13,6 +13,8 @@ namespace DotRocks.Analyzers.Driver;
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
 {
+    private const string BuilderMetadataName = "DotRocks.Data.DotRocksConnectionStringBuilder";
+
     /// <inheritdoc />
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } =
     [DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpoint];
@@ -49,11 +51,15 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
         }
 
         if (
-            AnalyzerSyntaxHelpers.IsNamedType(type, "DotRocks.Data.DotRocksConnectionStringBuilder")
+            AnalyzerSyntaxHelpers.IsNamedType(type, BuilderMetadataName)
             && objectCreation.Initializer is not null
         )
         {
-            ReportIfInsecureConnectionStringBuilderInitializer(context, objectCreation.Initializer);
+            BuilderState state = BuilderState.FromCreation(context, objectCreation);
+            if (state.EndpointExpression is { } endpoint && state.HasPassword)
+            {
+                Report(context, endpoint);
+            }
         }
     }
 
@@ -83,57 +89,25 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
             context,
             block
         );
-        Dictionary<string, BuilderState> localBuilders = CollectLocalBuilderStates(context, block);
-
-        foreach (
-            InvocationExpressionSyntax invocation in block
-                .DescendantNodes()
-                .OfType<InvocationExpressionSyntax>()
-        )
+        Dictionary<string, BuilderState> localBuilders = CollectLocalBuilders(context, block);
+        if (localConnectionStrings.Count == 0 && localBuilders.Count == 0)
         {
-            foreach (ArgumentSyntax argument in invocation.ArgumentList.Arguments)
-            {
-                ReportIfInsecureLocalConnectionString(
-                    context,
-                    localConnectionStrings,
-                    argument.Expression
-                );
-                ReportIfInsecureBuilderConnectionString(
-                    context,
-                    localBuilders,
-                    argument.Expression
-                );
-            }
+            return;
         }
 
-        foreach (
-            ObjectCreationExpressionSyntax objectCreation in block
-                .DescendantNodes()
-                .OfType<ObjectCreationExpressionSyntax>()
-        )
+        // One pass in source order, so a builder is judged by the keywords assigned to it before
+        // each use of its connection string.
+        foreach (SyntaxNode node in block.DescendantNodes())
         {
             if (
-                !AnalyzerSyntaxHelpers.IsConnectionStringConsumer(
-                    context.SemanticModel.GetTypeInfo(objectCreation).Type
-                )
+                localBuilders.Count > 0
+                && node is AssignmentExpressionSyntax or InvocationExpressionSyntax
             )
             {
-                continue;
+                ApplyKeywordAssignment(context, node, localBuilders);
             }
 
-            foreach (ArgumentSyntax argument in objectCreation.ArgumentList?.Arguments ?? [])
-            {
-                ReportIfInsecureLocalConnectionString(
-                    context,
-                    localConnectionStrings,
-                    argument.Expression
-                );
-                ReportIfInsecureBuilderConnectionString(
-                    context,
-                    localBuilders,
-                    argument.Expression
-                );
-            }
+            ReportIfInsecureArgument(context, node, localConnectionStrings, localBuilders);
         }
     }
 
@@ -161,7 +135,7 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
         return values;
     }
 
-    private static Dictionary<string, BuilderState> CollectLocalBuilderStates(
+    private static Dictionary<string, BuilderState> CollectLocalBuilders(
         SyntaxNodeAnalysisContext context,
         BlockSyntax block
     )
@@ -177,17 +151,80 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
                 variable.Initializer?.Value is ObjectCreationExpressionSyntax objectCreation
                 && AnalyzerSyntaxHelpers.IsNamedType(
                     context.SemanticModel.GetTypeInfo(objectCreation).Type,
-                    "DotRocks.Data.DotRocksConnectionStringBuilder"
+                    BuilderMetadataName
                 )
-                && objectCreation.Initializer is not null
             )
             {
-                BuilderState state = GetBuilderState(context, objectCreation.Initializer);
-                builders[variable.Identifier.ValueText] = state;
+                builders[variable.Identifier.ValueText] = BuilderState.FromCreation(
+                    context,
+                    objectCreation
+                );
             }
         }
 
         return builders;
+    }
+
+    private static void ApplyKeywordAssignment(
+        SyntaxNodeAnalysisContext context,
+        SyntaxNode node,
+        Dictionary<string, BuilderState> localBuilders
+    )
+    {
+        if (
+            ConnectionStringBuilderSyntax.TryGetKeywordAssignment(context, node, out var assignment)
+            && assignment.Target is IdentifierNameSyntax identifier
+            && localBuilders.TryGetValue(identifier.Identifier.ValueText, out BuilderState? state)
+        )
+        {
+            state.Apply(context, node);
+        }
+    }
+
+    private static void ReportIfInsecureArgument(
+        SyntaxNodeAnalysisContext context,
+        SyntaxNode node,
+        Dictionary<string, string> localConnectionStrings,
+        Dictionary<string, BuilderState> localBuilders
+    )
+    {
+        ArgumentListSyntax? argumentList;
+        if (node is InvocationExpressionSyntax { ArgumentList: var invocationArguments } invocation)
+        {
+            if (
+                !AnalyzerSyntaxHelpers.IsDotRocksSymbol(
+                    context.SemanticModel.GetSymbolInfo(invocation).Symbol
+                )
+            )
+            {
+                return;
+            }
+
+            argumentList = invocationArguments;
+        }
+        else if (
+            node is ObjectCreationExpressionSyntax { ArgumentList: var creationArguments } creation
+            && AnalyzerSyntaxHelpers.IsConnectionStringConsumer(
+                context.SemanticModel.GetTypeInfo(creation).Type
+            )
+        )
+        {
+            argumentList = creationArguments;
+        }
+        else
+        {
+            return;
+        }
+
+        foreach (ArgumentSyntax argument in argumentList?.Arguments ?? [])
+        {
+            ReportIfInsecureLocalConnectionString(
+                context,
+                localConnectionStrings,
+                argument.Expression
+            );
+            ReportIfInsecureBuilderConnectionString(context, localBuilders, argument.Expression);
+        }
     }
 
     private static void ReportIfInsecureLocalConnectionString(
@@ -202,7 +239,7 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
                 identifier.Identifier.ValueText,
                 out string? value
             )
-            && IsInsecureStreamLoadConnectionString(value)
+            && ConnectionStringText.IsInsecureStreamLoadConnectionString(value)
         )
         {
             Report(context, expression);
@@ -225,9 +262,10 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
             && memberAccess.Expression is IdentifierNameSyntax builderIdentifier
             && localBuilders.TryGetValue(
                 builderIdentifier.Identifier.ValueText,
-                out BuilderState state
+                out BuilderState? state
             )
-            && state.IsInsecure
+            && state.EndpointExpression is not null
+            && state.HasPassword
         )
         {
             Report(context, expression);
@@ -241,71 +279,11 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
     {
         if (
             AnalyzerSyntaxHelpers.GetConstantString(context, expression) is { } connectionString
-            && IsInsecureStreamLoadConnectionString(connectionString)
+            && ConnectionStringText.IsInsecureStreamLoadConnectionString(connectionString)
         )
         {
             Report(context, expression);
         }
-    }
-
-    private static void ReportIfInsecureConnectionStringBuilderInitializer(
-        SyntaxNodeAnalysisContext context,
-        InitializerExpressionSyntax initializer
-    )
-    {
-        BuilderState state = GetBuilderState(context, initializer);
-        if (state.EndpointExpression is not null && state.IsInsecure)
-        {
-            Report(context, state.EndpointExpression);
-        }
-    }
-
-    private static BuilderState GetBuilderState(
-        SyntaxNodeAnalysisContext context,
-        InitializerExpressionSyntax initializer
-    )
-    {
-        ExpressionSyntax? httpEndpointExpression = null;
-        bool hasPassword = false;
-
-        foreach (ExpressionSyntax expression in initializer.Expressions)
-        {
-            if (
-                expression is AssignmentExpressionSyntax assignment
-                && assignment.Left is IdentifierNameSyntax identifier
-            )
-            {
-                if (
-                    string.Equals(
-                        identifier.Identifier.ValueText,
-                        "StreamLoadEndpoint",
-                        StringComparison.Ordinal
-                    )
-                    && AnalyzerSyntaxHelpers.GetConstantString(context, assignment.Right)
-                        is { } endpoint
-                    && endpoint.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                )
-                {
-                    httpEndpointExpression = assignment.Right;
-                }
-
-                if (
-                    string.Equals(
-                        identifier.Identifier.ValueText,
-                        "Password",
-                        StringComparison.Ordinal
-                    )
-                    && !string.IsNullOrEmpty(
-                        AnalyzerSyntaxHelpers.GetConstantString(context, assignment.Right)
-                    )
-                )
-                {
-                    hasPassword = true;
-                }
-            }
-        }
-
-        return new BuilderState(httpEndpointExpression, hasPassword);
     }
 
     private static void Report(SyntaxNodeAnalysisContext context, SyntaxNode node)
@@ -318,14 +296,78 @@ public sealed class InsecureStreamLoadEndpointAnalyzer : DiagnosticAnalyzer
         );
     }
 
-    private static bool IsInsecureStreamLoadConnectionString(string value) =>
-        value.IndexOf("stream load endpoint=http://", StringComparison.OrdinalIgnoreCase) >= 0
-        && value.IndexOf("password=", StringComparison.OrdinalIgnoreCase) >= 0;
-
-    private readonly struct BuilderState(ExpressionSyntax? endpointExpression, bool hasPassword)
+    // The keyword values assigned to one builder in source. Only constant values are tracked;
+    // anything else clears the endpoint, because its scheme is unknown.
+    private sealed class BuilderState
     {
-        public ExpressionSyntax? EndpointExpression { get; } = endpointExpression;
+        public ExpressionSyntax? EndpointExpression { get; private set; }
 
-        public bool IsInsecure => EndpointExpression is not null && hasPassword;
+        public bool HasPassword { get; private set; }
+
+        public static BuilderState FromCreation(
+            SyntaxNodeAnalysisContext context,
+            ObjectCreationExpressionSyntax objectCreation
+        )
+        {
+            var state = new BuilderState();
+
+            // A connection string passed to the constructor already carries its keyword values.
+            // Track them independently: a secure initial endpoint can later be replaced by HTTP.
+            if (
+                objectCreation.ArgumentList?.Arguments.FirstOrDefault()?.Expression is { } argument
+                && AnalyzerSyntaxHelpers.GetConstantString(context, argument)
+                    is { } connectionString
+            )
+            {
+                state.HasPassword = ConnectionStringText.TryGetPassword(connectionString, out _);
+                if (
+                    ConnectionStringText.TryGetStreamLoadEndpoint(
+                        connectionString,
+                        out ConnectionStringEntry entry
+                    ) && ConnectionStringText.IsHttpEndpoint(entry.Value)
+                )
+                {
+                    state.EndpointExpression = argument;
+                }
+            }
+
+            if (objectCreation.Initializer is not null)
+            {
+                foreach (ExpressionSyntax expression in objectCreation.Initializer.Expressions)
+                {
+                    state.Apply(context, expression);
+                }
+            }
+
+            return state;
+        }
+
+        public void Apply(SyntaxNodeAnalysisContext context, SyntaxNode node)
+        {
+            if (
+                !ConnectionStringBuilderSyntax.TryGetKeywordAssignment(
+                    context,
+                    node,
+                    out ConnectionStringKeywordAssignment assignment
+                )
+            )
+            {
+                return;
+            }
+
+            string? constant = AnalyzerSyntaxHelpers.GetConstantString(context, assignment.Value);
+            if (assignment.Keyword == ConnectionStringText.PasswordKeyword)
+            {
+                HasPassword =
+                    constant is { } password && ConnectionStringText.HasNonWhitespace(password);
+            }
+            else if (assignment.Keyword == ConnectionStringText.StreamLoadEndpointKeyword)
+            {
+                EndpointExpression =
+                    constant is { } endpoint && ConnectionStringText.IsHttpEndpoint(endpoint)
+                        ? assignment.Value
+                        : null;
+            }
+        }
     }
 }

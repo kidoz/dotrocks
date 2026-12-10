@@ -215,6 +215,346 @@ public sealed class DotRocksUsageAnalyzerTests
         );
     }
 
+    // A verbatim string literal keeps quotes and tabs of the data out of the escaping rules.
+    private static string WithConnectionStringLiteral(string creation, string connectionString)
+    {
+        ArgumentNullException.ThrowIfNull(connectionString);
+        string verbatim = connectionString.Replace("\"", "\"\"", StringComparison.Ordinal);
+
+        return $$"""
+            internal static class Sample
+            {
+                public static void Create()
+                {
+                    _ = {{creation}}(@"{{verbatim}}");
+                }
+            }
+            """;
+    }
+
+    // The driver resolves four spellings of the endpoint keyword and two of the password keyword,
+    // ignores whitespace around '=', and unwraps quoted values. Each form sends credentials over
+    // plain HTTP exactly like the canonical one.
+    public static TheoryData<string> InsecureEndpointConnectionStrings() =>
+        new()
+        {
+            {
+                "Server=127.0.0.1;User ID=root;Password=open-sesame;Stream Load Endpoint=http://127.0.0.1:8030"
+            },
+            {
+                "Server=127.0.0.1;User ID=root;Pwd=open-sesame;StreamLoadEndpoint=http://127.0.0.1:8030"
+            },
+            {
+                "Server=127.0.0.1;User ID=root;password=open-sesame;stream load url=http://127.0.0.1:8030"
+            },
+            {
+                "Server=127.0.0.1;User ID=root;Password=open-sesame;Http Endpoint=HTTP://127.0.0.1:8030"
+            },
+            {
+                "Server=127.0.0.1;User ID=root;Password = open-sesame;Stream Load Endpoint = http://127.0.0.1:8030"
+            },
+            {
+                "Server=127.0.0.1;User ID=root;\tPwd\t=\topen-sesame;StreamLoadEndpoint\t=\thttp://127.0.0.1:8030"
+            },
+            {
+                "Server=127.0.0.1;User ID=root;Password=\"open-sesame\";Http Endpoint=\"http://127.0.0.1:8030\""
+            },
+            {
+                "Server=127.0.0.1;User ID=root;Password='s;e';Stream Load Endpoint='http://127.0.0.1:8030'"
+            },
+            {
+                "Server=127.0.0.1;User ID=root;Database=x=password=;Password=open-sesame;Stream Load Endpoint=http://127.0.0.1:8030"
+            },
+            {
+                "Password=open-sesame;Stream Load Endpoint=https://old;Http Endpoint=http://127.0.0.1:8030"
+            },
+        };
+
+    [Theory]
+    [MemberData(nameof(InsecureEndpointConnectionStrings))]
+    public async Task InsecureStreamLoadEndpointConnectionstringForms_ReportsDiagnostic(
+        string connectionString
+    )
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + WithConnectionStringLiteral(
+                        "new DotRocks.Data.Loading.DotRocksStreamLoadClient",
+                        connectionString
+                    )
+            )
+            .ConfigureAwait(true);
+
+        Diagnostic diagnostic = Assert.Single(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+        // The message never carries the connection string, so the password is not echoed.
+        Assert.DoesNotContain(
+            "open-sesame",
+            diagnostic.GetMessage(CultureInfo.InvariantCulture),
+            StringComparison.Ordinal
+        );
+    }
+
+    public static TheoryData<string> SecureEndpointConnectionStrings() =>
+        new()
+        {
+            {
+                "Server=127.0.0.1;User ID=root;Password=open-sesame;Stream Load Endpoint=https://127.0.0.1:8030"
+            },
+            // "http://" inside another value is not an endpoint.
+            {
+                "Server=127.0.0.1;User ID=root;Password=http://not-the-endpoint;Stream Load Endpoint=https://127.0.0.1:8030"
+            },
+            { "Server=127.0.0.1;User ID=root;Database=stream load endpoint=http://127.0.0.1:8030" },
+            {
+                "Password=open-sesame;Stream Load Endpoint=http://old;Http Endpoint=https://127.0.0.1:8030"
+            },
+        };
+
+    [Theory]
+    [MemberData(nameof(SecureEndpointConnectionStrings))]
+    public async Task SecureStreamLoadEndpointConnectionstringForms_DoNotReportDiagnostic(
+        string connectionString
+    )
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + WithConnectionStringLiteral(
+                        "new DotRocks.Data.Loading.DotRocksStreamLoadClient",
+                        connectionString
+                    )
+            )
+            .ConfigureAwait(true);
+
+        Assert.DoesNotContain(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointSetOnBuilderAfterConstruction_ReportsDiagnostic()
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + """
+
+                    internal static class Sample
+                    {
+                        public static void Create()
+                        {
+                            var builder = new DotRocks.Data.DotRocksConnectionStringBuilder("Server=127.0.0.1;User ID=root");
+                            builder.Password = "open-sesame";
+                            builder.StreamLoadEndpoint = "http://127.0.0.1:8030";
+                            _ = new DotRocks.Data.Loading.DotRocksStreamLoadClient(builder.ConnectionString);
+                        }
+                    }
+                    """
+            )
+            .ConfigureAwait(true);
+
+        Diagnostic diagnostic = Assert.Single(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+        var sourceText = await diagnostic
+            .Location.SourceTree!.GetTextAsync(TestContext.Current.CancellationToken)
+            .ConfigureAwait(true);
+        Assert.Equal(
+            "builder.ConnectionString",
+            sourceText.ToString(diagnostic.Location.SourceSpan)
+        );
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointSetThroughBuilderIndexerAndAdd_ReportsDiagnostic()
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + """
+
+                    internal static class Sample
+                    {
+                        public static void Create()
+                        {
+                            var builder = new DotRocks.Data.DotRocksConnectionStringBuilder();
+                            builder["Pwd"] = "open-sesame";
+                            builder.Add("Stream Load URL", "http://127.0.0.1:8030");
+                            _ = new DotRocks.Data.DotRocksConnection(builder.ConnectionString);
+                        }
+                    }
+                    """
+            )
+            .ConfigureAwait(true);
+
+        Assert.Single(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointPassedToBuilderConstructor_ReportsDiagnosticOnUse()
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + """
+
+                    internal static class Sample
+                    {
+                        public static void Create()
+                        {
+                            var builder = new DotRocks.Data.DotRocksConnectionStringBuilder(
+                                "Server=127.0.0.1;User ID=root;Pwd=open-sesame;StreamLoadEndpoint=http://127.0.0.1:8030");
+                            _ = new DotRocks.Data.DotRocksConnection(builder.ConnectionString);
+                        }
+                    }
+                    """
+            )
+            .ConfigureAwait(true);
+
+        Assert.Contains(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+    }
+
+    [Fact]
+    public async Task BuilderConstructorPasswordThenEndpointDowngrade_ReportsDiagnostic()
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + """
+
+                    internal static class Sample
+                    {
+                        public static void Create()
+                        {
+                            var builder = new DotRocks.Data.DotRocksConnectionStringBuilder(
+                                "Server=127.0.0.1;User ID=root;Password=open-sesame;StreamLoadEndpoint=https://safe");
+                            builder.StreamLoadEndpoint = "http://127.0.0.1:8030";
+                            _ = new DotRocks.Data.DotRocksConnection(builder.ConnectionString);
+                        }
+                    }
+                    """
+            )
+            .ConfigureAwait(true);
+
+        Assert.Single(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+    }
+
+    [Fact]
+    public async Task BuilderConstructorPasswordAndInitializerEndpoint_ReportsDiagnostic()
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + """
+
+                    internal static class Sample
+                    {
+                        public static void Create()
+                        {
+                            _ = new DotRocks.Data.DotRocksConnectionStringBuilder(
+                                "Server=127.0.0.1;User ID=root;Password=open-sesame")
+                            {
+                                StreamLoadEndpoint = "http://127.0.0.1:8030",
+                            };
+                        }
+                    }
+                    """
+            )
+            .ConfigureAwait(true);
+
+        Assert.Single(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+    }
+
+    [Fact]
+    public async Task BuilderSwitchedToHttpsBeforeUse_DoesNotReportDiagnostic()
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + """
+
+                    internal static class Sample
+                    {
+                        public static void Create()
+                        {
+                            var builder = new DotRocks.Data.DotRocksConnectionStringBuilder();
+                            builder.StreamLoadEndpoint = "http://127.0.0.1:8030";
+                            builder.Password = "open-sesame";
+                            builder.StreamLoadEndpoint = "https://127.0.0.1:8030";
+                            _ = new DotRocks.Data.DotRocksConnection(builder.ConnectionString);
+                        }
+                    }
+                    """
+            )
+            .ConfigureAwait(true);
+
+        Assert.DoesNotContain(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+    }
+
+    [Fact]
+    public async Task PasswordPropertyOfUnrelatedType_DoesNotMakeABuilderInsecure()
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                DotRocksStubs
+                    + """
+
+                    internal sealed class Options
+                    {
+                        public string Password { get; set; } = string.Empty;
+                    }
+
+                    internal static class Sample
+                    {
+                        public static void Create()
+                        {
+                            var builder = new DotRocks.Data.DotRocksConnectionStringBuilder();
+                            var options = new Options();
+                            options.Password = "open-sesame";
+                            builder.StreamLoadEndpoint = "http://127.0.0.1:8030";
+                            _ = new DotRocks.Data.DotRocksConnection(builder.ConnectionString);
+                        }
+                    }
+                    """
+            )
+            .ConfigureAwait(true);
+
+        Assert.DoesNotContain(
+            diagnostics,
+            diagnostic =>
+                diagnostic.Id
+                == DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId
+        );
+    }
+
     [Fact]
     public async Task EfEntityWithKeyAndNoValueGeneratedNever_ReportsDiagnostic()
     {
@@ -952,6 +1292,196 @@ public sealed class DotRocksUsageAnalyzerTests
             fixedSource,
             StringComparison.Ordinal
         );
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointCodeFix_ChangesOnlyTheEndpointScheme()
+    {
+        const string source = """
+            namespace DotRocks.Data.Loading
+            {
+                public sealed class DotRocksStreamLoadClient
+                {
+                    public DotRocksStreamLoadClient(string connectionString) { }
+                }
+            }
+
+            internal static class Sample
+            {
+                public static void Create()
+                {
+                    _ = new DotRocks.Data.Loading.DotRocksStreamLoadClient(
+                        "Password=http://not-the-endpoint;Stream Load Endpoint=http://127.0.0.1:8030");
+                }
+            }
+            """;
+
+        string fixedSource = await ApplyFirstCodeFixAsync(
+                source,
+                new InsecureStreamLoadEndpointAnalyzer(),
+                new InsecureStreamLoadEndpointCodeFixProvider()
+            )
+            .ConfigureAwait(true);
+
+        Assert.Contains(
+            "\"Password=http://not-the-endpoint;Stream Load Endpoint=https://127.0.0.1:8030\"",
+            fixedSource,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain("https://not-the-endpoint", fixedSource, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointCodeFix_HandlesWhitespaceQuotesAndAliases()
+    {
+        const string source = """
+            namespace DotRocks.Data.Loading
+            {
+                public sealed class DotRocksStreamLoadClient
+                {
+                    public DotRocksStreamLoadClient(string connectionString) { }
+                }
+            }
+
+            internal static class Sample
+            {
+                public static void Create()
+                {
+                    _ = new DotRocks.Data.Loading.DotRocksStreamLoadClient(
+                        "Pwd = 's;e';Http Endpoint = 'http://127.0.0.1:8030'");
+                }
+            }
+            """;
+
+        string fixedSource = await ApplyFirstCodeFixAsync(
+                source,
+                new InsecureStreamLoadEndpointAnalyzer(),
+                new InsecureStreamLoadEndpointCodeFixProvider()
+            )
+            .ConfigureAwait(true);
+
+        Assert.Contains(
+            "Pwd = 's;e';Http Endpoint = 'https://127.0.0.1:8030'",
+            fixedSource,
+            StringComparison.Ordinal
+        );
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointCodeFix_FixesTheLiteralBehindALocalVariable()
+    {
+        const string source = """
+            namespace DotRocks.Data.Loading
+            {
+                public sealed class DotRocksStreamLoadClient
+                {
+                    public DotRocksStreamLoadClient(string connectionString) { }
+                }
+            }
+
+            internal static class Sample
+            {
+                public static void Create()
+                {
+                    var connectionString =
+                        "Server=127.0.0.1;User ID=root;Password=open-sesame;Stream Load Endpoint=http://127.0.0.1:8030";
+                    _ = new DotRocks.Data.Loading.DotRocksStreamLoadClient(connectionString);
+                }
+            }
+            """;
+
+        string fixedSource = await ApplyFirstCodeFixAsync(
+                source,
+                new InsecureStreamLoadEndpointAnalyzer(),
+                new InsecureStreamLoadEndpointCodeFixProvider()
+            )
+            .ConfigureAwait(true);
+
+        Assert.Contains(
+            "Password=open-sesame;Stream Load Endpoint=https://127.0.0.1:8030",
+            fixedSource,
+            StringComparison.Ordinal
+        );
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointCodeFix_FixesBuilderInitializerEndpointValue()
+    {
+        const string source = """
+            namespace System.Data.Common
+            {
+                public class DbConnectionStringBuilder { }
+            }
+
+            namespace DotRocks.Data
+            {
+                public sealed class DotRocksConnectionStringBuilder : System.Data.Common.DbConnectionStringBuilder
+                {
+                    public string Password { get; set; } = string.Empty;
+
+                    public string StreamLoadEndpoint { get; set; } = string.Empty;
+                }
+            }
+
+            internal static class Sample
+            {
+                public static void Create()
+                {
+                    _ = new DotRocks.Data.DotRocksConnectionStringBuilder
+                    {
+                        Password = "open-sesame",
+                        StreamLoadEndpoint = "http://127.0.0.1:8030",
+                    };
+                }
+            }
+            """;
+
+        string fixedSource = await ApplyFirstCodeFixAsync(
+                source,
+                new InsecureStreamLoadEndpointAnalyzer(),
+                new InsecureStreamLoadEndpointCodeFixProvider()
+            )
+            .ConfigureAwait(true);
+
+        Assert.Contains(
+            "StreamLoadEndpoint = \"https://127.0.0.1:8030\"",
+            fixedSource,
+            StringComparison.Ordinal
+        );
+        Assert.Contains("Password = \"open-sesame\"", fixedSource, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InsecureStreamLoadEndpointCodeFix_IsNotOfferedWhenNoLiteralIsLocated()
+    {
+        const string source = """
+            namespace DotRocks.Data.Loading
+            {
+                public sealed class DotRocksStreamLoadClient
+                {
+                    public DotRocksStreamLoadClient(string connectionString) { }
+                }
+            }
+
+            internal static class Sample
+            {
+                public static void Create()
+                {
+                    // The diagnostic covers the whole concatenation, which no single literal holds.
+                    _ = new DotRocks.Data.Loading.DotRocksStreamLoadClient(
+                        "Server=127.0.0.1;Password=open-sesame;" + "Stream Load Endpoint=http://127.0.0.1:8030");
+                }
+            }
+            """;
+
+        (IReadOnlyList<CodeAction> actions, _) = await RegisterCodeFixesAsync(
+                source,
+                new InsecureStreamLoadEndpointAnalyzer(),
+                new InsecureStreamLoadEndpointCodeFixProvider()
+            )
+            .ConfigureAwait(true);
+
+        Assert.Empty(actions);
     }
 
     [Fact]

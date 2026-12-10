@@ -34,9 +34,9 @@ All diagnostics default to **Warning** severity and are enabled by default.
 
 | ID | Trigger | Recommendation |
 |---|---|---|
-| **DTR0001** | A connection string uses an HTTP Stream Load endpoint with credentials. | Use HTTPS for the `Stream Load Endpoint` so Basic credentials are not sent in cleartext. See [Security](security.md). |
+| **DTR0001** | A connection string uses an HTTP Stream Load endpoint with credentials: in a literal, behind a local, or on a `DotRocksConnectionStringBuilder` (initializer, property, indexer, or `Add`). Every keyword spelling the driver accepts is matched (`Stream Load Endpoint`, `StreamLoadEndpoint`, `Stream Load URL`, `Http Endpoint`; `Password`, `Pwd`), with or without whitespace around `=` and with quoted values. | Use HTTPS for the Stream Load endpoint so Basic credentials are not sent in cleartext. The code fix changes only the endpoint's scheme. See [Security](security.md). |
 | **DTR0009** | Interpolated or concatenated SQL is assigned with `=` to `DotRocksCommand.CommandText` or `DotRocksFlightSqlCommand.CommandText`. | Use parameter placeholders (e.g. `@id`) with `DotRocksParameter` values. This is an SQL-injection signal. |
-| **DTR0012** | A DotRocks connection string contains a literal password. | Load the password from configuration, environment, or a secret store. |
+| **DTR0012** | A DotRocks connection string contains a literal password, or one is assigned to a `DotRocksConnectionStringBuilder` through its `Password` property, its indexer, or `Add`. The connection string is parsed entry by entry, so an empty password is not reported and `password=` inside the value of another keyword is not mistaken for one. | Load the password from configuration, environment, or a secret store. |
 
 DTR0009 also checks command constructors, including target-typed `new` and reordered
 named arguments, object initializers, and C# 14 null-conditional simple assignments such as

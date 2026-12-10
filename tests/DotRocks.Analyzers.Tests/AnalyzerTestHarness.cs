@@ -82,6 +82,7 @@ internal static class AnalyzerTestHarness
             }
 
             public sealed class DotRocksConnectionStringBuilder
+                : System.Data.Common.DbConnectionStringBuilder
             {
                 public DotRocksConnectionStringBuilder() { }
 

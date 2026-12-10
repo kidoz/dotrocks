@@ -10,7 +10,7 @@ using Microsoft.CodeAnalysis.CSharp.Syntax;
 namespace DotRocks.Analyzers.CodeFixes;
 
 /// <summary>
-/// Code fix provider for insecure Stream Load endpoint literals.
+/// Code fix provider for insecure Stream Load endpoints.
 /// </summary>
 [ExportCodeFixProvider(
     LanguageNames.CSharp,
@@ -19,6 +19,9 @@ namespace DotRocks.Analyzers.CodeFixes;
 [Shared]
 public sealed class InsecureStreamLoadEndpointCodeFixProvider : CodeFixProvider
 {
+    private const string HttpScheme = "http://";
+    private const string HttpsScheme = "https://";
+
     /// <inheritdoc />
     public override ImmutableArray<string> FixableDiagnosticIds { get; } =
     [DotRocksDiagnosticDescriptors.InsecureStreamLoadEndpointDiagnosticId];
@@ -33,25 +36,29 @@ public sealed class InsecureStreamLoadEndpointCodeFixProvider : CodeFixProvider
         SyntaxNode? root = await document
             .GetSyntaxRootAsync(context.CancellationToken)
             .ConfigureAwait(false);
-        if (root is null)
+        SemanticModel? model = await document
+            .GetSemanticModelAsync(context.CancellationToken)
+            .ConfigureAwait(false);
+        if (root is null || model is null)
         {
             return;
         }
 
         foreach (Diagnostic diagnostic in context.Diagnostics)
         {
-            LiteralExpressionSyntax? literal = root.FindNode(
-                    diagnostic.Location.SourceSpan,
-                    getInnermostNodeForTie: true
+            LiteralExpressionSyntax? literal = await FindStringLiteralAsync(
+                    root.FindNode(diagnostic.Location.SourceSpan, getInnermostNodeForTie: true),
+                    model,
+                    context.CancellationToken
                 )
-                .FirstAncestorOrSelf<LiteralExpressionSyntax>();
-            if (literal is null || !literal.IsKind(SyntaxKind.StringLiteralExpression))
+                .ConfigureAwait(false);
+            if (literal is null)
             {
                 continue;
             }
 
             string value = literal.Token.ValueText;
-            if (!value.Contains("http://", StringComparison.OrdinalIgnoreCase))
+            if (!TryLocateHttpScheme(value, out int schemeIndex))
             {
                 continue;
             }
@@ -60,7 +67,7 @@ public sealed class InsecureStreamLoadEndpointCodeFixProvider : CodeFixProvider
                 CodeAction.Create(
                     "Use HTTPS Stream Load endpoint",
                     cancellationToken =>
-                        ReplaceLiteralAsync(document, literal, value, cancellationToken),
+                        ReplaceLiteralAsync(document, literal, schemeIndex, cancellationToken),
                     nameof(InsecureStreamLoadEndpointCodeFixProvider)
                 ),
                 diagnostic
@@ -68,10 +75,57 @@ public sealed class InsecureStreamLoadEndpointCodeFixProvider : CodeFixProvider
         }
     }
 
+    // The diagnostic sits on a string literal, or on the local or constant that holds one.
+    private static async Task<LiteralExpressionSyntax?> FindStringLiteralAsync(
+        SyntaxNode node,
+        SemanticModel model,
+        CancellationToken cancellationToken
+    )
+    {
+        if (node.FirstAncestorOrSelf<LiteralExpressionSyntax>() is { } literal)
+        {
+            return literal.IsKind(SyntaxKind.StringLiteralExpression) ? literal : null;
+        }
+
+        if (
+            model.GetSymbolInfo(node, cancellationToken).Symbol
+                is { DeclaringSyntaxReferences.Length: > 0 } symbol
+            && await symbol
+                .DeclaringSyntaxReferences[0]
+                .GetSyntaxAsync(cancellationToken)
+                .ConfigureAwait(false)
+                is VariableDeclaratorSyntax
+                {
+                    Initializer.Value: LiteralExpressionSyntax initializer
+                }
+        )
+        {
+            return initializer.IsKind(SyntaxKind.StringLiteralExpression) ? initializer : null;
+        }
+
+        return null;
+    }
+
+    // A connection string has its scheme changed only at the Stream Load endpoint value: a
+    // password that happens to contain "http://" is left untouched. A bare endpoint, as assigned
+    // in a builder initializer, is the value itself.
+    private static bool TryLocateHttpScheme(string value, out int schemeIndex)
+    {
+        if (ConnectionStringText.TryGetStreamLoadEndpoint(value, out ConnectionStringEntry entry))
+        {
+            schemeIndex = entry.ValueIndex;
+            return ConnectionStringText.IsHttpEndpoint(entry.Value);
+        }
+
+        string trimmed = value.TrimStart();
+        schemeIndex = value.Length - trimmed.Length;
+        return trimmed.StartsWith(HttpScheme, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static async Task<Document> ReplaceLiteralAsync(
         Document document,
         LiteralExpressionSyntax literal,
-        string value,
+        int schemeIndex,
         CancellationToken cancellationToken
     )
     {
@@ -83,16 +137,12 @@ public sealed class InsecureStreamLoadEndpointCodeFixProvider : CodeFixProvider
             return document;
         }
 
-        string updated = ReplaceFirstHttpScheme(value);
+        string updated = literal
+            .Token.ValueText.Remove(schemeIndex, HttpScheme.Length)
+            .Insert(schemeIndex, HttpsScheme);
         LiteralExpressionSyntax replacement = SyntaxFactory
             .LiteralExpression(SyntaxKind.StringLiteralExpression, SyntaxFactory.Literal(updated))
             .WithTriviaFrom(literal);
         return document.WithSyntaxRoot(root.ReplaceNode(literal, replacement));
-    }
-
-    private static string ReplaceFirstHttpScheme(string value)
-    {
-        int index = value.IndexOf("http://", StringComparison.OrdinalIgnoreCase);
-        return index < 0 ? value : value.Remove(index, "http://".Length).Insert(index, "https://");
     }
 }

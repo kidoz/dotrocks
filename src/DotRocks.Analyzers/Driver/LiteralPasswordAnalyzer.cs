@@ -13,8 +13,6 @@ namespace DotRocks.Analyzers.Driver;
 [DiagnosticAnalyzer(LanguageNames.CSharp)]
 public sealed class LiteralPasswordAnalyzer : DiagnosticAnalyzer
 {
-    private static readonly string[] PasswordKeywords = ["password=", "pwd="];
-
     /// <inheritdoc />
     public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics { get; } =
     [DotRocksDiagnosticDescriptors.LiteralPassword];
@@ -34,6 +32,10 @@ public sealed class LiteralPasswordAnalyzer : DiagnosticAnalyzer
             SyntaxKind.ObjectCreationExpression
         );
         context.RegisterSyntaxNodeAction(AnalyzeInvocation, SyntaxKind.InvocationExpression);
+        context.RegisterSyntaxNodeAction(
+            AnalyzeSimpleAssignment,
+            SyntaxKind.SimpleAssignmentExpression
+        );
         context.RegisterSyntaxNodeAction(AnalyzeBlock, SyntaxKind.Block);
     }
 
@@ -62,19 +64,22 @@ public sealed class LiteralPasswordAnalyzer : DiagnosticAnalyzer
         // Only inspect calls into DotRocks APIs to avoid flagging unrelated user code that merely
         // contains a similar string (for example a logging call).
         if (
-            !AnalyzerSyntaxHelpers.IsDotRocksSymbol(
+            AnalyzerSyntaxHelpers.IsDotRocksSymbol(
                 context.SemanticModel.GetSymbolInfo(invocation).Symbol
             )
         )
         {
-            return;
+            foreach (ArgumentSyntax argument in invocation.ArgumentList.Arguments)
+            {
+                ReportIfConstantPassword(context, argument.Expression);
+            }
         }
 
-        foreach (ArgumentSyntax argument in invocation.ArgumentList.Arguments)
-        {
-            ReportIfConstantPassword(context, argument.Expression);
-        }
+        ReportIfLiteralBuilderPassword(context, invocation);
     }
+
+    private static void AnalyzeSimpleAssignment(SyntaxNodeAnalysisContext context) =>
+        ReportIfLiteralBuilderPassword(context, context.Node);
 
     private static void AnalyzeBlock(SyntaxNodeAnalysisContext context)
     {
@@ -185,30 +190,28 @@ public sealed class LiteralPasswordAnalyzer : DiagnosticAnalyzer
         }
     }
 
-    private static bool ContainsLiteralPassword(string connectionString)
+    // A password assigned to a connection-string builder is the same hard-coded credential as one
+    // inside a connection-string literal. The diagnostic sits on the value, never the keyword, and
+    // carries no message arguments, so the password itself is never echoed.
+    private static void ReportIfLiteralBuilderPassword(
+        SyntaxNodeAnalysisContext context,
+        SyntaxNode node
+    )
     {
-        foreach (string keyword in PasswordKeywords)
+        if (
+            ConnectionStringBuilderSyntax.TryGetKeywordAssignment(context, node, out var assignment)
+            && assignment.Keyword == ConnectionStringText.PasswordKeyword
+            && AnalyzerSyntaxHelpers.GetConstantString(context, assignment.Value) is { } password
+            && ConnectionStringText.HasNonWhitespace(password)
+        )
         {
-            int keyIndex = connectionString.IndexOf(keyword, StringComparison.OrdinalIgnoreCase);
-            if (keyIndex < 0)
-            {
-                continue;
-            }
-
-            int valueStart = keyIndex + keyword.Length;
-            int valueEnd = connectionString.IndexOf(';', valueStart);
-            string value =
-                valueEnd < 0
-                    ? connectionString.Substring(valueStart)
-                    : connectionString.Substring(valueStart, valueEnd - valueStart);
-            if (value.Trim().Length > 0)
-            {
-                return true;
-            }
+            Report(context, assignment.Value);
         }
-
-        return false;
     }
+
+    private static bool ContainsLiteralPassword(string connectionString) =>
+        ConnectionStringText.TryGetPassword(connectionString, out string password)
+        && ConnectionStringText.HasNonWhitespace(password);
 
     private static void Report(SyntaxNodeAnalysisContext context, SyntaxNode node) =>
         context.ReportDiagnostic(

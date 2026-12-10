@@ -33,6 +33,13 @@
     <PackageReference Include="Microsoft.CodeAnalysis.CSharp" PrivateAssets="all" />
   </ItemGroup>
 
+  <!-- The code-fix assembly shares the connection-string parsing behind the diagnostics it
+       fixes; internals stay out of the package's public API. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="DotRocks.Analyzers.CodeFixes" />
+    <InternalsVisibleTo Include="DotRocks.Analyzers.Tests" />
+  </ItemGroup>
+
   <ItemGroup>
     <AdditionalFiles Include="ReleaseTracking/AnalyzerReleases.Shipped.md" />
     <AdditionalFiles Include="ReleaseTracking/AnalyzerReleases.Unshipped.md" />

@@ -1,6 +1,8 @@
+using System.Globalization;
 using DotRocks.Analyzers.Driver;
 using DotRocks.Analyzers.Infrastructure;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Text;
 using Xunit;
 
 namespace DotRocks.Analyzers.Tests;
@@ -563,6 +565,156 @@ public sealed class DotRocksDriverSecurityAnalyzerTests
                     public static void Run()
                     {
                         _ = new DotRocks.Data.DotRocksConnection("Server=127.0.0.1;User ID=root");
+                    }
+                }
+                """
+            )
+            .ConfigureAwait(true);
+
+        AssertNoDiagnostic(diagnostics, DotRocksDiagnosticDescriptors.LiteralPasswordDiagnosticId);
+    }
+
+    public static TheoryData<string> LiteralPasswordConnectionStrings() =>
+        new()
+        {
+            { "Server=127.0.0.1;User ID=root;Password = open-sesame" },
+            { "Server=127.0.0.1;User ID=root;\tPWD\t=\topen-sesame " },
+            { "Server=127.0.0.1;User ID=root;Password=\"open-sesame\"" },
+            { "Server=127.0.0.1;User ID=root;Password=\"\"\"hello\"\"\"" },
+            { "Server=127.0.0.1;User ID=root;Password='s;e'" },
+            // The first "password=" belongs to the value of another keyword.
+            { "Server=127.0.0.1;Database=x=password=;Password=open-sesame" },
+            // DbConnectionStringBuilder resolves duplicate keywords to the last value.
+            { "Server=127.0.0.1;Password=;Pwd=open-sesame" },
+        };
+
+    [Theory]
+    [MemberData(nameof(LiteralPasswordConnectionStrings))]
+    public async Task LiteralPasswordConnectionstringForms_ReportsDiagnostic(
+        string connectionString
+    )
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(WithConnectionStringLiteral(connectionString))
+            .ConfigureAwait(true);
+
+        Diagnostic diagnostic = Assert.Single(
+            diagnostics,
+            diagnostic => diagnostic.Id == DotRocksDiagnosticDescriptors.LiteralPasswordDiagnosticId
+        );
+        // The message never carries the connection string, so the password is not echoed.
+        Assert.DoesNotContain(
+            "open-sesame",
+            diagnostic.GetMessage(CultureInfo.InvariantCulture),
+            StringComparison.Ordinal
+        );
+    }
+
+    [Theory]
+    [InlineData("Server=127.0.0.1;User ID=root;Password=")]
+    [InlineData("Server=127.0.0.1;User ID=root;Password= ")]
+    [InlineData("Server=127.0.0.1;User ID=root;Password=\"\"")]
+    [InlineData("Server=127.0.0.1;User ID=root;Database=Password=not-a-password")]
+    public async Task EmptyLiteralPasswordForms_DoNotReport(string connectionString)
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(WithConnectionStringLiteral(connectionString))
+            .ConfigureAwait(true);
+
+        AssertNoDiagnostic(diagnostics, DotRocksDiagnosticDescriptors.LiteralPasswordDiagnosticId);
+    }
+
+    // A verbatim string literal keeps quotes and tabs of the data out of the escaping rules.
+    private static string WithConnectionStringLiteral(string connectionString)
+    {
+        ArgumentNullException.ThrowIfNull(connectionString);
+        string verbatim = connectionString.Replace("\"", "\"\"", StringComparison.Ordinal);
+
+        return $$"""
+            internal static class Sample
+            {
+                public static void Run()
+                {
+                    _ = new DotRocks.Data.DotRocksConnection(@"{{verbatim}}");
+                }
+            }
+            """;
+    }
+
+    public static TheoryData<string> LiteralPasswordBuilderAssignments() =>
+        new()
+        {
+            {
+                "_ = new DotRocks.Data.DotRocksConnectionStringBuilder { Password = \"open-sesame\" };"
+            },
+            { "builder.Password = \"open-sesame\";" },
+            { "builder[\"Password\"] = \"open-sesame\";" },
+            { "builder[\"pwd\"] = \"open-sesame\";" },
+            { "builder.Add(\"Password\", \"open-sesame\");" },
+        };
+
+    [Theory]
+    [MemberData(nameof(LiteralPasswordBuilderAssignments))]
+    public async Task LiteralPasswordAssignedToBuilder_ReportsDiagnostic(string assignment)
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                $$"""
+                internal static class Sample
+                {
+                    public static void Run()
+                    {
+                        var builder = new DotRocks.Data.DotRocksConnectionStringBuilder();
+                        {{assignment}}
+                    }
+                }
+                """
+            )
+            .ConfigureAwait(true);
+
+        Diagnostic diagnostic = Assert.Single(
+            diagnostics,
+            diagnostic => diagnostic.Id == DotRocksDiagnosticDescriptors.LiteralPasswordDiagnosticId
+        );
+        Assert.DoesNotContain(
+            "open-sesame",
+            diagnostic.GetMessage(CultureInfo.InvariantCulture),
+            StringComparison.Ordinal
+        );
+        Assert.NotNull(diagnostic.Location.SourceTree);
+        SourceText sourceText = await diagnostic
+            .Location.SourceTree.GetTextAsync(TestContext.Current.CancellationToken)
+            .ConfigureAwait(true);
+
+        Assert.Equal("\"open-sesame\"", sourceText.ToString(diagnostic.Location.SourceSpan));
+    }
+
+    public static TheoryData<string> NonLiteralPasswordBuilderAssignments() =>
+        new()
+        {
+            { "builder.Password = password;" },
+            { "builder[\"Password\"] = password;" },
+            { "builder.Add(\"Password\", password);" },
+            { "builder.Add(keyword, \"open-sesame\");" },
+            // A property named Password on an unrelated type is not a connection-string builder.
+            { "options.Password = \"open-sesame\";" },
+        };
+
+    [Theory]
+    [MemberData(nameof(NonLiteralPasswordBuilderAssignments))]
+    public async Task NonLiteralOrUnrelatedPasswordAssignments_DoNotReport(string assignment)
+    {
+        Diagnostic[] diagnostics = await AnalyzeAsync(
+                $$"""
+                internal sealed class Options
+                {
+                    public string Password { get; set; } = string.Empty;
+                }
+
+                internal static class Sample
+                {
+                    public static void Run(string password, string keyword)
+                    {
+                        var builder = new DotRocks.Data.DotRocksConnectionStringBuilder();
+                        var options = new Options();
+                        {{assignment}}
                     }
                 }
                 """
