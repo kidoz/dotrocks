@@ -125,6 +125,68 @@ public sealed class DotRocksSqlGenerationTests
         Assert.DoesNotContain("LIKE CONCAT(@prefix", sql, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void ToQueryString_TranslatesStringAdditionToConcat()
+    {
+        using var context = CreateContext();
+
+        string sql = context
+            .Widgets.Select(widget => widget.Name + " " + widget.Name)
+            .ToQueryString();
+
+        // StarRocks evaluates `+` between strings as numeric addition (NULL for non-numeric
+        // text), so C# concatenation has to reach the server as CONCAT().
+        Assert.Contains("CONCAT(`w`.`Name`, ' ', `w`.`Name`)", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain(" + ", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ToQueryString_TranslatesStringConcatInPredicatesToConcat()
+    {
+        using var context = CreateContext();
+
+        string sql = context
+            .Widgets.Where(widget => string.Concat(widget.Name, widget.Name) == "ab")
+            .ToQueryString();
+
+        Assert.Contains(
+            "WHERE CONCAT(`w`.`Name`, `w`.`Name`) = 'ab'",
+            sql,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain(" + ", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ToQueryString_KeepsNullProtectionAroundNullableConcatOperands()
+    {
+        using var context = CreateContext();
+
+        string sql = context
+            .Widgets.Where(widget => widget.Name + widget.Description == "ab")
+            .ToQueryString();
+
+        // CONCAT returns NULL when any argument is NULL; EF's null protection keeps a null
+        // column behaving like the empty string, as it does in C#.
+        Assert.Contains(
+            "CONCAT(`w`.`Name`, COALESCE(`w`.`Description`, '')) = 'ab'",
+            sql,
+            StringComparison.Ordinal
+        );
+        Assert.DoesNotContain(" + ", sql, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ToQueryString_KeepsNumericAdditionAsPlus()
+    {
+        using var context = CreateContext();
+
+        string sql = context.Widgets.Where(widget => widget.Id + 1 == 2).ToQueryString();
+
+        Assert.Contains("`w`.`Id` + 1", sql, StringComparison.Ordinal);
+        Assert.DoesNotContain("CONCAT", sql, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static UnitContext CreateContext()
     {
         var optionsBuilder = new DbContextOptionsBuilder<UnitContext>();
@@ -162,5 +224,7 @@ public sealed class DotRocksSqlGenerationTests
         public int Id { get; set; }
 
         public string Name { get; set; } = string.Empty;
+
+        public string? Description { get; set; }
     }
 }

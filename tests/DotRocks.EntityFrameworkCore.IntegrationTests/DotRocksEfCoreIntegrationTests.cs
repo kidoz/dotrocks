@@ -628,6 +628,48 @@ public sealed class DotRocksEfCoreIntegrationTests
     }
 
     [Fact]
+    public async Task StringConcatination_RoundTripsThroughConcatAgainstStarRocks()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+
+        await using var context = CreateLiveContext();
+        await EnsureWidgetTableAsync(context).ConfigureAwait(true);
+
+        try
+        {
+            // StarRocks evaluates `+` between strings as numeric addition ('one' + '-' is
+            // NULL), so concatenation has to reach the server as CONCAT().
+            var names = await context
+                .Widgets.OrderBy(widget => widget.Id)
+                .Select(widget => widget.Name + "-" + widget.Name)
+                .ToListAsync(TestContext.Current.CancellationToken)
+                .ConfigureAwait(true);
+            Assert.Equal(["one-one", "two-two", "three-three"], names);
+
+            var matched = await context
+                .Widgets.Where(widget => string.Concat(widget.Name, "!") == "two!")
+                .Select(widget => widget.Id)
+                .ToListAsync(TestContext.Current.CancellationToken)
+                .ConfigureAwait(true);
+            Assert.Equal([2], matched);
+
+            // A null operand concatenates as the empty string, as it does in C#; CONCAT itself
+            // would return NULL for the whole row.
+            string? suffix = null;
+            var withNull = await context
+                .Widgets.OrderBy(widget => widget.Id)
+                .Select(widget => widget.Name + suffix)
+                .ToListAsync(TestContext.Current.CancellationToken)
+                .ConfigureAwait(true);
+            Assert.Equal(["one", "two", "three"], withNull);
+        }
+        finally
+        {
+            await DropWidgetTableAsync(context).ConfigureAwait(true);
+        }
+    }
+
+    [Fact]
     public async Task DetectAsync_ReadsLiveServerVersion()
     {
         IntegrationTestEnvironment.SkipUnlessEnabled();

@@ -88,6 +88,75 @@ internal sealed class DotRocksQuerySqlGenerator(QuerySqlGeneratorDependencies de
         return updateExpression;
     }
 
+    // StarRocks, like MySQL, evaluates `+` between strings as numeric addition: `'a' + 'b'` is
+    // NULL and `'1' + '2'` is 3. C# string concatenation therefore has to reach the server as
+    // CONCAT(). EF Core's nullability processor has already wrapped nullable operands in
+    // COALESCE(x, ''), so CONCAT's any-NULL-is-NULL rule cannot surface.
+    protected override Expression VisitSqlBinary(SqlBinaryExpression sqlBinaryExpression)
+    {
+        if (
+            sqlBinaryExpression.OperatorType != ExpressionType.Add
+            || sqlBinaryExpression.Type != typeof(string)
+        )
+        {
+            return base.VisitSqlBinary(sqlBinaryExpression);
+        }
+
+        // `a + b + c` arrives as Add(Add(a, b), c); flatten the chain so one CONCAT carries
+        // every operand. Concatenation is associative, so nesting does not change the result.
+        var operands = new List<SqlExpression>();
+        CollectConcatOperands(sqlBinaryExpression, operands);
+
+        Sql.Append("CONCAT(");
+        for (int i = 0; i < operands.Count; i++)
+        {
+            if (i > 0)
+            {
+                Sql.Append(", ");
+            }
+
+            Visit(operands[i]);
+        }
+
+        Sql.Append(")");
+        return sqlBinaryExpression;
+    }
+
+    // A string Add is rendered as a CONCAT() call, so it never needs the parentheses an infix
+    // operator would (EF would otherwise emit `(CONCAT(...)) = 'ab'`).
+    protected override bool RequiresParentheses(
+        SqlExpression outerExpression,
+        SqlExpression innerExpression
+    ) =>
+        innerExpression
+            is SqlBinaryExpression { OperatorType: ExpressionType.Add, Type: var innerType }
+        && innerType == typeof(string)
+            ? false
+            : base.RequiresParentheses(outerExpression, innerExpression);
+
+    private static void CollectConcatOperands(
+        SqlExpression expression,
+        List<SqlExpression> operands
+    )
+    {
+        if (
+            expression
+                is SqlBinaryExpression
+                {
+                    OperatorType: ExpressionType.Add,
+                    Type: var operandType,
+                } nested
+            && operandType == typeof(string)
+        )
+        {
+            CollectConcatOperands(nested.Left, operands);
+            CollectConcatOperands(nested.Right, operands);
+            return;
+        }
+
+        operands.Add(expression);
+    }
+
     protected override Expression VisitColumn(ColumnExpression columnExpression)
     {
         if (

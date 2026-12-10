@@ -20,7 +20,7 @@ For mapping entities to tables, see [EF Core entity mapping](ef-core-entity-mapp
 | Sets | `Contains` over a constant or parameter collection | Emits `IN (...)` |
 | Ordering / paging | `OrderBy`, `ThenBy`, `OrderByDescending`, `Skip`, `Take`, `Distinct` | See the `LIMIT`/`OFFSET` note below |
 | Execution | `FirstOrDefaultAsync`, `SingleAsync`, `ToListAsync`, `CountAsync`, `AnyAsync` | |
-| Strings | `StartsWith`, `EndsWith`, `Contains` | `LIKE` with backslash-escaped wildcards; StarRocks rejects an `ESCAPE` clause, so none is emitted |
+| Strings | `StartsWith`, `EndsWith`, `Contains`; `+` and `string.Concat` | `LIKE` with backslash-escaped wildcards; StarRocks rejects an `ESCAPE` clause, so none is emitted. Concatenation becomes `CONCAT()`; see [String concatenation](#string-concatenation) |
 | Aggregates | `Min`, `Max`, `Sum`, `Average`, plus conditional aggregation | See [Conditional aggregation](#conditional-aggregation) |
 | Grouping | `GroupBy` with key projection, `HAVING` predicates | |
 | Joins | `Join`, `GroupJoin`/`SelectMany` + `DefaultIfEmpty`, cross joins | `INNER JOIN` / `LEFT JOIN` / `CROSS JOIN` |
@@ -72,6 +72,21 @@ OFFSET @p
 
 When a captured parameter is `null`, an `==` / `!=` comparison against it is rewritten to
 `IS NULL` / `IS NOT NULL` instead of a `= NULL` comparison that would never match.
+
+### String concatenation
+
+`+` and `string.Concat` between strings translate to `CONCAT()`. StarRocks, like MySQL,
+evaluates `+` between strings as numeric addition: a live check on StarRocks 4.1.6 returned
+`NULL` for `'John' + ' ' + 'Doe'` and `3` for `'1' + '2'`. A nullable operand is wrapped in
+`COALESCE(x, '')`, so it concatenates as the empty string as it does in C# rather than making
+the whole result `NULL`:
+
+```sql
+// context.Widgets.Where(w => w.Name + w.Description == "ab")
+SELECT `w`.`id`
+FROM `widgets` AS `w`
+WHERE CONCAT(`w`.`name`, COALESCE(`w`.`description`, '')) = 'ab'
+```
 
 ## `Greatest` / `Least` and MySQL NULL semantics
 
