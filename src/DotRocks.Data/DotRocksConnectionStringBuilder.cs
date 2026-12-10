@@ -264,22 +264,9 @@ public sealed class DotRocksConnectionStringBuilder
         set
         {
             ArgumentNullException.ThrowIfNull(value);
-            Uri endpoint = new(value, UriKind.Absolute);
-            if (endpoint.Scheme is not ("http" or "https"))
-            {
-                throw new ArgumentException(
-                    "Stream Load Endpoint must use http or https.",
-                    nameof(value)
-                );
-            }
-
-            if (!string.IsNullOrEmpty(endpoint.UserInfo))
-            {
-                throw new ArgumentException(
-                    "Stream Load Endpoint must not include user information.",
-                    nameof(value)
-                );
-            }
+            Uri endpoint = DotRocksConnectionOptions.ValidateStreamLoadEndpoint(
+                new Uri(value, UriKind.Absolute)
+            );
 
             this[StreamLoadEndpointKeyword] = endpoint.AbsoluteUri;
         }

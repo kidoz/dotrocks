@@ -540,6 +540,9 @@ public sealed class ConnectionStringBuilderTests
     [Theory]
     [InlineData("ftp://starrocks.local:8030")]
     [InlineData("http://alice@starrocks.local:8030")]
+    // DotRocks builds the API paths itself, so a path on the endpoint would be silently dropped.
+    [InlineData("http://starrocks.local:8030/starrocks")]
+    [InlineData("https://starrocks.local:8443/api")]
     public void InvalidStreamLoadEndpoint_Throws(string endpoint)
     {
         var builder = new DotRocksConnectionStringBuilder();
@@ -550,11 +553,27 @@ public sealed class ConnectionStringBuilderTests
     [Theory]
     [InlineData("ftp://starrocks.local:8030")]
     [InlineData("http://alice@starrocks.local:8030")]
+    [InlineData("http://starrocks.local:8030/starrocks")]
+    [InlineData("https://starrocks.local:8443/api")]
     public void Parse_InvalidStreamLoadEndpoint_Throws(string endpoint)
     {
         Assert.Throws<ArgumentException>(() =>
             DotRocksConnectionOptions.Parse($"Stream Load Endpoint={endpoint}")
         );
+    }
+
+    [Theory]
+    [InlineData("http://starrocks.local:8030")]
+    [InlineData("http://starrocks.local:8030/")]
+    // A query is forwarded with every request; only the path is built by DotRocks.
+    [InlineData("http://starrocks.local:8030/?token=querysecret")]
+    public void Parse_StreamLoadEndpointAsOrigin_IsAccepted(string endpoint)
+    {
+        DotRocksConnectionOptions options = DotRocksConnectionOptions.Parse(
+            $"Stream Load Endpoint={endpoint}"
+        );
+
+        Assert.Equal(new Uri(endpoint), options.StreamLoadEndpoint);
     }
 
     [Fact]

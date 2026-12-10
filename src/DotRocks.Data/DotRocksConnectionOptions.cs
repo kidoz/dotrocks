@@ -324,6 +324,13 @@ internal sealed record DotRocksConnectionOptions(
             );
         }
 
+        ValidateStreamLoadEndpoint(streamLoadEndpoint);
+    }
+
+    // The one rule set for the Stream Load endpoint, shared by connection-string parsing and by
+    // the connection string builder so the two entry points cannot drift apart.
+    internal static Uri ValidateStreamLoadEndpoint(Uri streamLoadEndpoint)
+    {
         if (!streamLoadEndpoint.IsAbsoluteUri)
         {
             throw new ArgumentException(
@@ -347,6 +354,18 @@ internal sealed record DotRocksConnectionOptions(
                 nameof(streamLoadEndpoint)
             );
         }
+
+        if (streamLoadEndpoint.AbsolutePath != "/")
+        {
+            // The client builds the Stream Load API paths itself, so a path here would be dropped
+            // without a word and every load would go somewhere the caller did not configure.
+            throw new ArgumentException(
+                "Stream Load Endpoint must not include a path; DotRocks builds the Stream Load API paths itself.",
+                nameof(streamLoadEndpoint)
+            );
+        }
+
+        return streamLoadEndpoint;
     }
 
     private static DotRocksServerVersion? GetCompatibilityLevel(DbConnectionStringBuilder builder)
