@@ -853,6 +853,162 @@ public sealed class DotRocksMigrationsTests
         Assert.True(commands[0].TransactionSuppressed);
     }
 
+    // HasData reaches the provider as InsertData/UpdateData/DeleteData operations. Their rows are
+    // not tracked, so they carry literal values rather than parameters.
+    [Fact]
+    [SuppressMessage(
+        "Performance",
+        "CA1814:Prefer jagged arrays over multidimensional",
+        Justification = "EF Core data operations carry their row values in a rectangular array."
+    )]
+    public void Generate_InsertData_EmitsOneLiteralInsertPerRow()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        var operation = new InsertDataOperation
+        {
+            Schema = "unit_db",
+            Table = "widgets",
+            Columns = ["id", "name", "updated_at", "notes"],
+            ColumnTypes = ["int", "varchar(64)", "datetime", "varchar(64)"],
+            Values = new object[,]
+            {
+                // EF-generated migrations write a C# null for a null seed value.
+                { 1, "it's \\ done", new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc), null! },
+                {
+                    2,
+                    @"two\three",
+                    new DateTime(2026, 1, 2, 3, 4, 5, DateTimeKind.Utc).AddMicroseconds(123456),
+                    null!,
+                },
+            },
+        };
+
+        IReadOnlyList<MigrationCommand> commands = generator.Generate([operation], model: null);
+
+        Assert.Equal(2, commands.Count);
+        // StarRocks refuses a second write to a table inside one transaction.
+        Assert.All(commands, command => Assert.True(command.TransactionSuppressed));
+        AssertEqualDdl(
+            "INSERT INTO `unit_db`.`widgets` (`id`, `name`, `updated_at`, `notes`) "
+                + "VALUES (1, 'it''s \\\\ done', DATETIME '2026-01-02 03:04:05.000000', NULL);",
+            commands[0].CommandText.Trim()
+        );
+        AssertEqualDdl(
+            "INSERT INTO `unit_db`.`widgets` (`id`, `name`, `updated_at`, `notes`) "
+                + "VALUES (2, 'two\\\\three', DATETIME '2026-01-02 03:04:05.123456', NULL);",
+            commands[1].CommandText.Trim()
+        );
+        Assert.DoesNotContain("@p", commands[0].CommandText, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [SuppressMessage(
+        "Performance",
+        "CA1814:Prefer jagged arrays over multidimensional",
+        Justification = "EF Core data operations carry their row values in a rectangular array."
+    )]
+    public void Generate_UpdateData_EmitsOneLiteralUpdatePerRow()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        var operation = new UpdateDataOperation
+        {
+            Schema = "unit_db",
+            Table = "widgets",
+            KeyColumns = ["id"],
+            KeyColumnTypes = ["int"],
+            KeyValues = new object[,]
+            {
+                { 1 },
+                { 2 },
+            },
+            Columns = ["name"],
+            ColumnTypes = ["varchar(64)"],
+            Values = new object[,]
+            {
+                { "renamed" },
+                { "renamed too" },
+            },
+        };
+
+        IReadOnlyList<MigrationCommand> commands = generator.Generate([operation], model: null);
+
+        Assert.Equal(
+            [
+                "UPDATE `unit_db`.`widgets` SET `name` = 'renamed' WHERE `id` = 1;",
+                "UPDATE `unit_db`.`widgets` SET `name` = 'renamed too' WHERE `id` = 2;",
+            ],
+            commands.Select(command => command.CommandText.Trim())
+        );
+    }
+
+    [Fact]
+    [SuppressMessage(
+        "Performance",
+        "CA1814:Prefer jagged arrays over multidimensional",
+        Justification = "EF Core data operations carry their row values in a rectangular array."
+    )]
+    public void Generate_DeleteData_EmitsOneLiteralDeletePerRow()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        var operation = new DeleteDataOperation
+        {
+            Schema = "unit_db",
+            Table = "widgets",
+            KeyColumns = ["id"],
+            KeyColumnTypes = ["int"],
+            KeyValues = new object[,]
+            {
+                { 1 },
+                { 2 },
+                { 3 },
+            },
+        };
+
+        IReadOnlyList<MigrationCommand> commands = generator.Generate([operation], model: null);
+
+        Assert.Equal(
+            [
+                "DELETE FROM `unit_db`.`widgets` WHERE `id` = 1;",
+                "DELETE FROM `unit_db`.`widgets` WHERE `id` = 2;",
+                "DELETE FROM `unit_db`.`widgets` WHERE `id` = 3;",
+            ],
+            commands.Select(command => command.CommandText.Trim())
+        );
+    }
+
+    [Fact]
+    [SuppressMessage(
+        "Performance",
+        "CA1814:Prefer jagged arrays over multidimensional",
+        Justification = "EF Core data operations carry their row values in a rectangular array."
+    )]
+    public void Generate_DeleteData_ComparesANullKeyWithIsNull()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        var operation = new DeleteDataOperation
+        {
+            Schema = "unit_db",
+            Table = "widgets",
+            KeyColumns = ["id", "code"],
+            KeyColumnTypes = ["int", "varchar(64)"],
+            KeyValues = new object[,]
+            {
+                { 1, null! },
+            },
+        };
+
+        MigrationCommand command = Assert.Single(generator.Generate([operation], model: null));
+
+        AssertEqualDdl(
+            "DELETE FROM `unit_db`.`widgets` WHERE `id` = 1 AND `code` IS NULL;",
+            command.CommandText.Trim()
+        );
+    }
+
     // Counts ';' outside single-quoted literals: StarRocks would run one statement per count.
     private static int CountStatementTerminators(string sql)
     {

@@ -1,11 +1,13 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Text;
 using DotRocks.Data.Protocol.Commands;
 using DotRocks.EntityFrameworkCore.Metadata;
 using DotRocks.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Metadata;
 using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Migrations.Operations;
+using Microsoft.EntityFrameworkCore.Update;
 
 namespace DotRocks.EntityFrameworkCore.Migrations;
 
@@ -163,6 +165,78 @@ internal sealed class DotRocksMigrationsSqlGenerator(
         {
             builder.Append(statement).AppendLine(";");
             EndStatement(builder, suppressTransaction: operation.SuppressTransaction);
+        }
+    }
+
+    // EF Core concatenates the statement of every row of a data operation into one command and
+    // runs it inside a transaction. StarRocks runs every ';'-separated statement of one command
+    // while DotRocks reads back a single result, and it refuses a second write to a table inside
+    // one transaction. Each row therefore becomes its own command, transaction-suppressed like
+    // every other migration command.
+    protected override void Generate(
+        InsertDataOperation operation,
+        IModel? model,
+        MigrationCommandListBuilder builder,
+        bool terminate = true
+    )
+    {
+        if (!terminate)
+        {
+            base.Generate(operation, model, builder, terminate);
+            return;
+        }
+
+        foreach (
+            IReadOnlyModificationCommand modification in GenerateModificationCommands(
+                operation,
+                model
+            )
+        )
+        {
+            var statement = new StringBuilder();
+            SqlGenerator.AppendInsertOperation(statement, modification, 0);
+            builder.Append(statement.ToString());
+            EndStatement(builder, suppressTransaction: true);
+        }
+    }
+
+    protected override void Generate(
+        UpdateDataOperation operation,
+        IModel? model,
+        MigrationCommandListBuilder builder
+    )
+    {
+        foreach (
+            IReadOnlyModificationCommand modification in GenerateModificationCommands(
+                operation,
+                model
+            )
+        )
+        {
+            var statement = new StringBuilder();
+            SqlGenerator.AppendUpdateOperation(statement, modification, 0);
+            builder.Append(statement.ToString());
+            EndStatement(builder, suppressTransaction: true);
+        }
+    }
+
+    protected override void Generate(
+        DeleteDataOperation operation,
+        IModel? model,
+        MigrationCommandListBuilder builder
+    )
+    {
+        foreach (
+            IReadOnlyModificationCommand modification in GenerateModificationCommands(
+                operation,
+                model
+            )
+        )
+        {
+            var statement = new StringBuilder();
+            SqlGenerator.AppendDeleteOperation(statement, modification, 0);
+            builder.Append(statement.ToString());
+            EndStatement(builder, suppressTransaction: true);
         }
     }
 

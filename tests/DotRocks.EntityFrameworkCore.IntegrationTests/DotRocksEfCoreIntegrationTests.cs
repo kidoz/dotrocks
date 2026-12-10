@@ -34,6 +34,8 @@ public sealed class DotRocksEfCoreIntegrationTests
     private const string UnsupportedMigrationId = "202606200003_UnsupportedSchemaMutation";
     private const string UnsupportedDownMigrationWidgetTableName = "ef_unsupported_down_widgets";
     private const string UnsupportedDownMigrationId = "202606200004_UnsupportedDownMigration";
+    private const string SeedMigrationWidgetTableName = "ef_seed_migration_widgets";
+    private const string SeedMigrationId = "202606200005_SeedEfMigrationWidget";
     private static readonly string[] IdStoreColumn = ["id"];
     private static readonly string[] NameStoreColumn = ["name"];
 
@@ -1839,6 +1841,93 @@ public sealed class DotRocksEfCoreIntegrationTests
     [SuppressMessage(
         "Security",
         "EF1003:Method inserts concatenated strings directly into the SQL",
+        Justification = "The migration cleanup SQL is assembled only from fixed sanitized identifiers."
+    )]
+    public async Task MigrateAsync_HasDataSeedsRowsWithOneLiteralInsertPerCommand()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+
+        await using DotRocksTestContext setupContext = CreateLiveContext();
+        await EnsureLinqDatabaseAsync(setupContext).ConfigureAwait(true);
+        await setupContext
+            .Database.ExecuteSqlRawAsync(
+                "DROP TABLE IF EXISTS "
+                    + DelimitIdentifier(LinqDatabaseName)
+                    + "."
+                    + DelimitIdentifier(SeedMigrationWidgetTableName),
+                token
+            )
+            .ConfigureAwait(true);
+        await setupContext
+            .Database.ExecuteSqlRawAsync(
+                "DROP TABLE IF EXISTS "
+                    + DelimitIdentifier(LinqDatabaseName)
+                    + "."
+                    + DelimitIdentifier("__EFMigrationsHistory"),
+                token
+            )
+            .ConfigureAwait(true);
+
+        var interceptor = new CapturingCommandInterceptor();
+        using var context = new SeedMigrationTestContext(
+            CreateDbContextOptions<SeedMigrationTestContext>(
+                BuildDatabaseConnectionString(LinqDatabaseName),
+                interceptor
+            )
+        );
+
+        await context.Database.MigrateAsync(token).ConfigureAwait(true);
+
+        // HasData is not tracked, so each row travels as its own single-statement command that
+        // carries literal values: StarRocks would otherwise answer a multi-statement INSERT with
+        // more than one result.
+        CapturedCommand[] inserts = interceptor
+            .NonQueryCommands("INSERT")
+            .Where(command =>
+                command.CommandText.Contains(SeedMigrationWidgetTableName, StringComparison.Ordinal)
+            )
+            .ToArray();
+        Assert.Equal(3, inserts.Length);
+        foreach (CapturedCommand command in inserts)
+        {
+            Assert.DoesNotContain("@p", command.CommandText, StringComparison.Ordinal);
+            Assert.Equal(1, CountStatementTerminators(command.CommandText));
+        }
+
+        List<string?> names = await context
+            .SeedWidgets.AsNoTracking()
+            .OrderBy(widget => widget.Id)
+            .Select(widget => widget.Name)
+            .ToListAsync(token)
+            .ConfigureAwait(true);
+        Assert.Equal(["alpha", "it's \\ beta", null], names);
+        Assert.Equal(
+            new DateTime(2026, 6, 21, 1, 2, 3, DateTimeKind.Utc),
+            await context
+                .SeedWidgets.AsNoTracking()
+                .Where(widget => widget.Id == 1)
+                .Select(widget => widget.UpdatedAt)
+                .SingleAsync(token)
+                .ConfigureAwait(true)
+        );
+
+        // Applying the migration again finds it in the history table and inserts nothing.
+        interceptor.Clear();
+        await context.Database.MigrateAsync(token).ConfigureAwait(true);
+        Assert.DoesNotContain(
+            interceptor.Commands,
+            command =>
+                command.CommandText.Contains(SeedMigrationWidgetTableName, StringComparison.Ordinal)
+                && command.CommandText.StartsWith("INSERT", StringComparison.OrdinalIgnoreCase)
+        );
+        Assert.Equal(3, await context.SeedWidgets.CountAsync(token).ConfigureAwait(true));
+    }
+
+    [Fact]
+    [SuppressMessage(
+        "Security",
+        "EF1003:Method inserts concatenated strings directly into the SQL",
         Justification = "The migration cleanup, verification, and SHOW CREATE SQL is assembled only from fixed sanitized identifiers and parameter placeholders."
     )]
     public async Task MigrateAsync_CreatesConfiguredTableShape()
@@ -3093,6 +3182,31 @@ public sealed class DotRocksEfCoreIntegrationTests
         return builder.ConnectionString;
     }
 
+    // Counts ';' outside string literals, which is how many statements a command carries.
+    private static int CountStatementTerminators(string commandText)
+    {
+        int count = 0;
+        bool quoted = false;
+        for (int index = 0; index < commandText.Length; index++)
+        {
+            char current = commandText[index];
+            if (current == '\\')
+            {
+                index++;
+            }
+            else if (current == '\'')
+            {
+                quoted = !quoted;
+            }
+            else if (current == ';' && !quoted)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
     private static string DelimitIdentifier(string identifier) =>
         "`" + identifier.Replace("`", "``", StringComparison.Ordinal) + "`";
 
@@ -3377,6 +3491,46 @@ public sealed class DotRocksEfCoreIntegrationTests
         "CA1812:Avoid uninstantiated internal classes",
         Justification = "The test methods instantiate this nested context through its primary constructor."
     )]
+    private sealed class SeedMigrationTestContext(
+        DbContextOptions<SeedMigrationTestContext> options
+    ) : DbContext(options)
+    {
+        public DbSet<EfSeedWidget> SeedWidgets => Set<EfSeedWidget>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder
+                .Entity<EfSeedWidget>()
+                .ToTable(SeedMigrationWidgetTableName, LinqDatabaseName)
+                .HasKey(widget => widget.Id);
+            modelBuilder.Entity<EfSeedWidget>().HasStarRocksPrimaryKey("id");
+            modelBuilder
+                .Entity<EfSeedWidget>()
+                .Property(widget => widget.Id)
+                .ValueGeneratedNever()
+                .HasColumnName("id");
+            modelBuilder
+                .Entity<EfSeedWidget>()
+                .Property(widget => widget.Name)
+                .HasColumnName("name")
+                .HasMaxLength(64);
+            modelBuilder.Entity<EfSeedWidget>().ToTable(table => table.HasComment("Seed widgets"));
+            modelBuilder
+                .Entity<EfSeedWidget>()
+                .Property(widget => widget.Name)
+                .HasComment("Display name");
+            modelBuilder
+                .Entity<EfSeedWidget>()
+                .Property(widget => widget.UpdatedAt)
+                .HasColumnName("updated_at");
+        }
+    }
+
+    [SuppressMessage(
+        "Performance",
+        "CA1812:Avoid uninstantiated internal classes",
+        Justification = "The test methods instantiate this nested context through its primary constructor."
+    )]
     private sealed class TableShapeMigrationTestContext(
         DbContextOptions<TableShapeMigrationTestContext> options
     ) : DbContext(options)
@@ -3526,6 +3680,90 @@ public sealed class DotRocksEfCoreIntegrationTests
         protected override void Down(MigrationBuilder migrationBuilder)
         {
             migrationBuilder.DropTable(name: MigrationWidgetTableName, schema: LinqDatabaseName);
+        }
+    }
+
+    [DbContext(typeof(SeedMigrationTestContext))]
+    [Migration(SeedMigrationId)]
+    [SuppressMessage(
+        "Performance",
+        "CA1812:Avoid uninstantiated internal classes",
+        Justification = "EF Core discovers this migration through assembly metadata."
+    )]
+    private sealed class SeedEfMigrationWidget : Migration
+    {
+        [SuppressMessage(
+            "Performance",
+            "CA1814:Prefer jagged arrays over multidimensional",
+            Justification = "EF Core data operations carry their row values in a rectangular array."
+        )]
+        protected override void Up(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder
+                .CreateTable(
+                    name: SeedMigrationWidgetTableName,
+                    schema: LinqDatabaseName,
+                    columns: table => new
+                    {
+                        Id = table.Column<int>(name: "id", nullable: false),
+                        Name = table.Column<string>(
+                            name: "name",
+                            type: "varchar(64)",
+                            nullable: true,
+                            comment: "Display name"
+                        ),
+                        UpdatedAt = table.Column<DateTime>(
+                            name: "updated_at",
+                            type: "datetime",
+                            nullable: false
+                        ),
+                    },
+                    constraints: table =>
+                    {
+                        table.PrimaryKey("PK_ef_seed_migration_widgets", row => row.Id);
+                    },
+                    comment: "Seed widgets"
+                )
+                .Annotation("DotRocks:KeyModel", DotRocksTableKeyModel.PrimaryKey);
+
+            // What dotnet ef migrations add writes for HasData: literal values, and null for a
+            // null property.
+            migrationBuilder.InsertData(
+                table: SeedMigrationWidgetTableName,
+                schema: LinqDatabaseName,
+                columns: ["id", "name", "updated_at"],
+                values: new object[,]
+                {
+                    { 1, "alpha", new DateTime(2026, 6, 21, 1, 2, 3, DateTimeKind.Utc) },
+                    { 2, @"it's \ beta", new DateTime(2026, 6, 21, 1, 2, 3, DateTimeKind.Utc) },
+                    { 3, null!, new DateTime(2026, 6, 21, 1, 2, 3, DateTimeKind.Utc) },
+                }
+            );
+        }
+
+        // dotnet ef writes a target model for every migration; data operations resolve their
+        // column types through it.
+        protected override void BuildTargetModel(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity(
+                "EfSeedWidget",
+                build =>
+                {
+                    build.ToTable(SeedMigrationWidgetTableName, LinqDatabaseName);
+                    build.Property<int>("Id").ValueGeneratedNever().HasColumnName("id");
+                    build.Property<string>("Name").HasMaxLength(64).HasColumnName("name");
+                    build.Property<DateTime>("UpdatedAt").HasColumnName("updated_at");
+                    build.HasKey("Id");
+                }
+            );
+        }
+
+        protected override void Down(MigrationBuilder migrationBuilder)
+        {
+            migrationBuilder.DropTable(
+                name: SeedMigrationWidgetTableName,
+                schema: LinqDatabaseName
+            );
         }
     }
 
@@ -3786,6 +4024,20 @@ public sealed class DotRocksEfCoreIntegrationTests
         public int Id { get; set; }
 
         public string Name { get; set; } = string.Empty;
+    }
+
+    [SuppressMessage(
+        "Performance",
+        "CA1812:Avoid uninstantiated internal classes",
+        Justification = "EF Core materializes this entity through query projection."
+    )]
+    private sealed class EfSeedWidget
+    {
+        public int Id { get; set; }
+
+        public string? Name { get; set; }
+
+        public DateTime UpdatedAt { get; set; }
     }
 
     [SuppressMessage(

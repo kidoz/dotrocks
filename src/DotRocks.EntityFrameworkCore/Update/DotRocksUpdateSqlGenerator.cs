@@ -140,8 +140,7 @@ internal sealed class DotRocksUpdateSqlGenerator(UpdateSqlGeneratorDependencies 
             }
 
             SqlGenerationHelper.DelimitIdentifier(builder, conditions[i].ColumnName);
-            builder.Append(" = ");
-            AppendParameter(builder, conditions[i], useOriginalValue: true);
+            AppendCondition(builder, conditions[i]);
         }
     }
 
@@ -175,6 +174,33 @@ internal sealed class DotRocksUpdateSqlGenerator(UpdateSqlGeneratorDependencies 
         }
     }
 
+    // SaveChanges tracks its rows, so every value travels as a parameter. The data operations of
+    // a migration (HasData) are not tracked: they carry no parameters, and EF Core writes their
+    // values as literals instead. A tracked row compares its key against the parameter of the
+    // original value; an untracked one against its literal value.
+    private void AppendCondition(StringBuilder builder, IColumnModification condition)
+    {
+        bool useOriginalValue = condition.UseOriginalValueParameter;
+        string? parameterName = useOriginalValue
+            ? condition.OriginalParameterName
+            : condition.ParameterName;
+        if (!string.IsNullOrEmpty(parameterName))
+        {
+            builder.Append(" = ");
+            SqlGenerationHelper.GenerateParameterNamePlaceholder(builder, parameterName);
+            return;
+        }
+
+        object? value = useOriginalValue ? condition.OriginalValue : condition.Value;
+        if (value is null)
+        {
+            builder.Append(" IS NULL");
+            return;
+        }
+
+        builder.Append(" = ").Append(GenerateLiteral(condition, value));
+    }
+
     private void AppendParameter(
         StringBuilder builder,
         IColumnModification operation,
@@ -184,13 +210,21 @@ internal sealed class DotRocksUpdateSqlGenerator(UpdateSqlGeneratorDependencies 
         string? parameterName = useOriginalValue
             ? operation.OriginalParameterName
             : operation.ParameterName;
-        if (string.IsNullOrEmpty(parameterName))
+        if (!string.IsNullOrEmpty(parameterName))
         {
-            throw new NotSupportedException(
-                "DotRocks EF Core SaveChanges supports only parameterized DML."
-            );
+            SqlGenerationHelper.GenerateParameterNamePlaceholder(builder, parameterName);
+            return;
         }
 
-        SqlGenerationHelper.GenerateParameterNamePlaceholder(builder, parameterName);
+        object? value = useOriginalValue ? operation.OriginalValue : operation.Value;
+        builder.Append(value is null ? "NULL" : GenerateLiteral(operation, value));
     }
+
+    // The type mapping owns the literal, so a string is escaped the way the driver escapes it
+    // and a date keeps its typed DATETIME form. The value is never part of an error message.
+    private static string GenerateLiteral(IColumnModification operation, object value) =>
+        operation.TypeMapping?.GenerateProviderValueSqlLiteral(value)
+        ?? throw new InvalidOperationException(
+            $"DotRocks EF Core cannot write a literal value for column '{operation.ColumnName}' because store type '{operation.ColumnType}' has no type mapping."
+        );
 }
