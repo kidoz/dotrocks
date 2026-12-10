@@ -28,3 +28,22 @@ dependencies.
 | `coverlet.collector` | Test coverage collection support. |
 | `xunit.runner.visualstudio` | xUnit test runner integration. |
 | `xunit.v3` | Unit and integration test framework. |
+
+## Transitive dependencies that reach applications
+
+The table above lists what DotRocks references directly. `DotRocks.Data` brings no third-party
+dependency into an application at all, and analyzer packages are consumed at build time only.
+The other runtime packages carry the dependencies below along with them; NuGet resolves them
+automatically, and their versions are pinned centrally in `Directory.Packages.props`.
+
+| Package | License | Brought by | Reaches applications through |
+| --- | --- | --- | --- |
+| `Apache.Arrow.Scalars` | Apache-2.0 | `Apache.Arrow` | `DotRocks.FlightSql` |
+| `Google.Protobuf` | BSD-3-Clause | `Apache.Arrow.Flight` | `DotRocks.FlightSql` |
+| `Grpc.Net.Common` | Apache-2.0 | `Grpc.Net.Client` | `DotRocks.FlightSql` |
+| `Microsoft.EntityFrameworkCore.Abstractions` | MIT | `Microsoft.EntityFrameworkCore` | `DotRocks.EntityFrameworkCore` |
+| `Microsoft.Extensions.Caching.Memory`, `Microsoft.Extensions.DependencyInjection`, `Microsoft.Extensions.Logging` | MIT | EF Core | `DotRocks.EntityFrameworkCore` |
+| `Microsoft.Extensions.Caching.Abstractions`, `Microsoft.Extensions.Configuration.Abstractions`, `Microsoft.Extensions.DependencyInjection.Abstractions`, `Microsoft.Extensions.Logging.Abstractions`, `Microsoft.Extensions.Options`, `Microsoft.Extensions.Primitives` | MIT | EF Core and gRPC | `net10.0` only |
+
+On `net11.0` the six abstractions in the last row ship with the .NET runtime itself rather than
+as packages.
