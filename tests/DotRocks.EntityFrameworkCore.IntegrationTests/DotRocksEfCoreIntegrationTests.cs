@@ -1928,6 +1928,60 @@ public sealed class DotRocksEfCoreIntegrationTests
     [SuppressMessage(
         "Security",
         "EF1003:Method inserts concatenated strings directly into the SQL",
+        Justification = "The migration cleanup SQL is assembled only from fixed sanitized identifiers."
+    )]
+    public async Task MigrateAsync_EmitsTableAndColumnComments()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+
+        await using DotRocksTestContext setupContext = CreateLiveContext();
+        await EnsureLinqDatabaseAsync(setupContext).ConfigureAwait(true);
+        await setupContext
+            .Database.ExecuteSqlRawAsync(
+                "DROP TABLE IF EXISTS "
+                    + DelimitIdentifier(LinqDatabaseName)
+                    + "."
+                    + DelimitIdentifier(SeedMigrationWidgetTableName),
+                token
+            )
+            .ConfigureAwait(true);
+        await setupContext
+            .Database.ExecuteSqlRawAsync(
+                "DROP TABLE IF EXISTS "
+                    + DelimitIdentifier(LinqDatabaseName)
+                    + "."
+                    + DelimitIdentifier("__EFMigrationsHistory"),
+                token
+            )
+            .ConfigureAwait(true);
+
+        using var context = new SeedMigrationTestContext(
+            CreateDbContextOptions<SeedMigrationTestContext>(
+                BuildDatabaseConnectionString(LinqDatabaseName)
+            )
+        );
+
+        await context.Database.MigrateAsync(token).ConfigureAwait(true);
+
+        // The provider used to drop both comments from CREATE TABLE silently.
+        string showCreate = await ReadShowCreateTableAsync(
+                context,
+                DelimitIdentifier(SeedMigrationWidgetTableName)
+            )
+            .ConfigureAwait(true);
+        Assert.Contains(
+            "`name` varchar(64) NULL COMMENT \"Display name\"",
+            showCreate,
+            StringComparison.Ordinal
+        );
+        Assert.Contains("COMMENT \"Seed widgets\"", showCreate, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    [SuppressMessage(
+        "Security",
+        "EF1003:Method inserts concatenated strings directly into the SQL",
         Justification = "The migration cleanup, verification, and SHOW CREATE SQL is assembled only from fixed sanitized identifiers and parameter placeholders."
     )]
     public async Task MigrateAsync_CreatesConfiguredTableShape()

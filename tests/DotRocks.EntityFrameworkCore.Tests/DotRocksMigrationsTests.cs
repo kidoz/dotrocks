@@ -853,6 +853,52 @@ public sealed class DotRocksMigrationsTests
         Assert.True(commands[0].TransactionSuppressed);
     }
 
+    // StarRocks accepts a table comment only after the key clause, and a column comment after the
+    // nullability. Before this the provider dropped both silently.
+    [Fact]
+    public void Generate_CreateTable_EmitsTableAndColumnComments()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        CreateTableOperation operation = CreateWidgetsTable();
+        operation.Comment = "Order widgets";
+        operation.Columns[1].Comment = "Display name";
+
+        string sql = GenerateSql(generator, operation);
+
+        AssertEqualDdl(
+            """
+            CREATE TABLE `unit_db`.`widgets` (
+                `id` int NOT NULL,
+                `name` varchar(64) NOT NULL COMMENT 'Display name'
+            ) DUPLICATE KEY(`id`)
+            COMMENT 'Order widgets'
+            DISTRIBUTED BY HASH(`id`) BUCKETS 1
+            PROPERTIES ('replication_num' = '1')
+            """,
+            sql
+        );
+    }
+
+    [Fact]
+    public void Generate_CreateTableWithQuoteAndBackslashInComment_EscapesComment()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        CreateTableOperation operation = CreateWidgetsTable();
+        operation.Comment = "it's \\ done; DROP TABLE widgets; -- \nsecond line";
+
+        string sql = GenerateSql(generator, operation);
+
+        Assert.Contains(
+            "COMMENT 'it''s \\\\ done; DROP TABLE widgets; -- \\nsecond line'",
+            sql,
+            StringComparison.Ordinal
+        );
+        // The semicolons stay inside the literal: none terminates the statement early.
+        Assert.Equal(0, CountStatementTerminators(sql));
+    }
+
     // HasData reaches the provider as InsertData/UpdateData/DeleteData operations. Their rows are
     // not tracked, so they carry literal values rather than parameters.
     [Fact]

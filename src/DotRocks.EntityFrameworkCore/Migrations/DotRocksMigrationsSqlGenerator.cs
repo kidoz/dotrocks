@@ -58,6 +58,15 @@ internal sealed class DotRocksMigrationsSqlGenerator(
         builder.Append(") ").Append(DotRocksTableKeyModels.ToKeyClause(shape.KeyModel)).Append("(");
         AppendDelimitedColumnList(builder, shape.KeyColumns);
         builder.AppendLine(")");
+
+        // StarRocks accepts the table comment only after the key clause.
+        if (operation.Comment is not null)
+        {
+            builder
+                .Append("COMMENT ")
+                .AppendLine(DotRocksStringLiteral.Generate(operation.Comment));
+        }
+
         if (shape.RandomDistribution)
         {
             builder.Append("DISTRIBUTED BY RANDOM BUCKETS ");
@@ -263,6 +272,12 @@ internal sealed class DotRocksMigrationsSqlGenerator(
         builder.Append(Dependencies.SqlGenerationHelper.DelimitIdentifier(name));
         builder.Append(" ").Append(GetStarRocksColumnType(schema, table, name, operation, model));
         builder.Append(operation.IsNullable ? " NULL" : " NOT NULL");
+        if (operation.Comment is not null)
+        {
+            // The comment is an escaped StarRocks string literal, so a quote, backslash, or
+            // control character cannot break out of it.
+            builder.Append(" COMMENT ").Append(DotRocksStringLiteral.Generate(operation.Comment));
+        }
     }
 
     // EF Core 10 and 11 emit AlterTableOperation for a changed table comment or table annotation,
