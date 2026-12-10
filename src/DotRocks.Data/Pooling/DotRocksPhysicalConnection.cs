@@ -62,6 +62,12 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
     internal uint ConnectionId { get; }
 
     /// <summary>
+    /// Whether the socket sends each write at once. Nagle's algorithm would hold the payload
+    /// write of a packet until its header write is acknowledged, which delays every round trip.
+    /// </summary>
+    internal bool IsNagleDisabled => _client.NoDelay;
+
+    /// <summary>
     /// True when the connection's protocol state is unusable: disposed, or broken mid-command
     /// (I/O failure, malformed packet, cancellation). Distinct from <see cref="IsReusable"/>,
     /// which additionally applies pool-reuse policy (session dirtiness, lifetime); a healthy
@@ -121,7 +127,10 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
 
         try
         {
-            client = new TcpClient();
+            // Each packet is written as its header and then its payload. Nagle's algorithm would
+            // hold the second write until the first is acknowledged, which delays every round
+            // trip of this request/response protocol; StarRocks answers only complete packets.
+            client = new TcpClient { NoDelay = true };
             await client
                 .ConnectAsync(options.Server, options.Port, linked.Token)
                 .ConfigureAwait(false);
