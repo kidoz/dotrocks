@@ -208,8 +208,8 @@ public sealed class PackageContentTests
                 {
                     string expectedVersion =
                         group.Attribute("targetFramework")!.Value == "net11.0"
-                            ? "11.0.0"
-                            : "10.0.15";
+                            ? "11.0.1"
+                            : "10.0.16";
                     Assert.Contains(
                         group.Elements(),
                         dependency =>

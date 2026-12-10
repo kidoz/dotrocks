@@ -4,13 +4,13 @@
     <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
   </PropertyGroup>
   <PropertyGroup>
-    <DotRocksEfCoreVersion>10.0.15</DotRocksEfCoreVersion>
+    <DotRocksEfCoreVersion>10.0.16</DotRocksEfCoreVersion>
     <DotRocksEfCoreVersion Condition="'$(TargetFramework)' == 'net11.0'"
-      >11.0.0</DotRocksEfCoreVersion>
+      >11.0.1</DotRocksEfCoreVersion>
   </PropertyGroup>
   <!-- Pin exact package versions; do not use floating versions. -->
   <ItemGroup Label="Testing">
-    <PackageVersion Include="Dapper" Version="2.1.89" />
+    <PackageVersion Include="Dapper" Version="2.1.100" />
     <PackageVersion
       Include="Microsoft.Extensions.DependencyInjection"
       Version="$(DotRocksEfCoreVersion)"
@@ -24,12 +24,12 @@
       Include="Microsoft.EntityFrameworkCore.Relational"
       Version="$(DotRocksEfCoreVersion)"
     />
-    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.9.0" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.9.0" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.9.0" />
-    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
-    <PackageVersion Include="xunit.v3" Version="4.0.3" />
-    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.1" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.Analyzers" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.NET.Test.Sdk" Version="18.13.0" />
+    <PackageVersion Include="xunit.v3" Version="4.0.4" />
+    <PackageVersion Include="xunit.runner.visualstudio" Version="4.0.2" />
     <PackageVersion Include="coverlet.collector" Version="10.1.1" />
   </ItemGroup>
   <ItemGroup Label="Arrow Flight SQL transport">
@@ -56,7 +56,7 @@
     Microsoft.CodeAnalysis.* versions.
   -->
   <ItemGroup Label="Roslyn workspace transitive pins">
-    <PackageVersion Include="Microsoft.CodeAnalysis.Workspaces.Common" Version="5.9.0" />
-    <PackageVersion Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" Version="5.9.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.Workspaces.Common" Version="5.12.0" />
+    <PackageVersion Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" Version="5.12.0" />
   </ItemGroup>
 </Project>
