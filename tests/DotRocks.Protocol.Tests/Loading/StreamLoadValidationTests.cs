@@ -70,4 +70,39 @@ public sealed class StreamLoadValidationTests
         Assert.Equal(option, exception.ParamName);
         Assert.DoesNotContain(value, exception.ToString(), StringComparison.Ordinal);
     }
+
+    // StarRocks carries the database and table names of a transaction in HTTP headers, so unlike
+    // the request path of a single load they admit printable ASCII only.
+    [Theory]
+    [InlineData("private-\u0410", "events", "databaseName")]
+    [InlineData("warehouse", "private-\u0410", "tableName")]
+    public void TransactionNamesOutsidePrintableAscii_FailWithNameOnly(
+        string databaseName,
+        string tableName,
+        string expectedParameter
+    )
+    {
+        var options = new DotRocksStreamLoadTransactionOptions { Label = "label" };
+
+        ArgumentException exception = Assert.Throws<ArgumentException>(() =>
+            options.BuildBeginHeaders(databaseName, tableName)
+        );
+
+        Assert.Equal(expectedParameter, exception.ParamName);
+        Assert.DoesNotContain("private-\u0410", exception.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TransactionNamesInPrintableAscii_BecomeTheDbAndTableHeaders()
+    {
+        var options = new DotRocksStreamLoadTransactionOptions { Label = "label" };
+
+        IReadOnlyDictionary<string, string> headers = options.BuildBeginHeaders(
+            "warehouse",
+            "events"
+        );
+
+        Assert.Equal("warehouse", headers["db"]);
+        Assert.Equal("events", headers["table"]);
+    }
 }

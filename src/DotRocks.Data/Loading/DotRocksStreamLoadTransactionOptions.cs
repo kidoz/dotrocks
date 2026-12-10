@@ -52,7 +52,7 @@ public sealed class DotRocksStreamLoadTransactionOptions
     )
     {
         var headers = BuildCommonHeaders(databaseName);
-        AddHeader(headers, "table", tableName);
+        AddTableHeader(headers, tableName);
         AddTimeSpanHeader(headers, "timeout", Timeout);
         AddTimeSpanHeader(headers, "idle_transaction_timeout", IdleTimeout);
         return headers;
@@ -74,7 +74,7 @@ public sealed class DotRocksStreamLoadTransactionOptions
             headers[header.Key] = header.Value;
         }
 
-        AddHeader(headers, "table", tableName);
+        AddTableHeader(headers, tableName);
         return headers;
     }
 
@@ -105,10 +105,11 @@ public sealed class DotRocksStreamLoadTransactionOptions
         return headers;
     }
 
-    private static void AddHeader(Dictionary<string, string> headers, string name, string value)
+    // The name is reported as the argument it came from, not as the header it becomes.
+    private static void AddTableHeader(Dictionary<string, string> headers, string tableName)
     {
-        StreamLoadHeaderValues.Validate(value, name);
-        headers[name] = value;
+        StreamLoadHeaderValues.Validate(tableName, nameof(tableName));
+        headers["table"] = tableName;
     }
 
     private static void AddTimeSpanHeader(
