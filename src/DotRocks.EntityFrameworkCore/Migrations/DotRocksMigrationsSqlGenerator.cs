@@ -191,6 +191,14 @@ internal sealed class DotRocksMigrationsSqlGenerator(
         builder.Append(operation.IsNullable ? " NULL" : " NOT NULL");
     }
 
+    // EF Core 10 and 11 emit AlterTableOperation for a changed table comment or table annotation,
+    // and its base implementation generates nothing. Refuse it instead of dropping the change.
+    protected override void Generate(
+        AlterTableOperation operation,
+        IModel? model,
+        MigrationCommandListBuilder builder
+    ) => throw CreateUnsupportedMigrationOperationException("ALTER TABLE");
+
     protected override void Generate(
         AddColumnOperation operation,
         IModel? model,

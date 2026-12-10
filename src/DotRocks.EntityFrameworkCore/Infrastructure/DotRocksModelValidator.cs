@@ -31,6 +31,14 @@ internal sealed class DotRocksModelValidator(
             ValidateTableShapeAnnotations(entityType);
         }
 
+        // StarRocks has no sequences; an EF model cannot carry one meaningfully.
+        foreach (ISequence sequence in model.GetSequences())
+        {
+            throw new NotSupportedException(
+                $"DotRocks EF Core does not support sequence '{sequence.Name}'; StarRocks has no sequences. Generate the values in the application instead."
+            );
+        }
+
         ValidateSharedTableShapeAnnotations(model);
 
         foreach (IEntityType entityType in model.GetEntityTypes())
@@ -38,6 +46,13 @@ internal sealed class DotRocksModelValidator(
             ValidateWritableTable(entityType);
         }
     }
+
+    private static readonly string[] StoredProcedureAnnotationNames =
+    [
+        RelationalAnnotationNames.InsertStoredProcedure,
+        RelationalAnnotationNames.UpdateStoredProcedure,
+        RelationalAnnotationNames.DeleteStoredProcedure,
+    ];
 
     private static void ValidateWritableTable(IEntityType entityType)
     {
@@ -98,6 +113,20 @@ internal sealed class DotRocksModelValidator(
             );
         }
 
+        // A stored procedure mapping would only fail when a migration is produced, so refuse it
+        // at model build time.
+        // The mappings are read from their configuration annotations: the relational model, which
+        // exposes them through public extensions, does not exist yet while the model is validated.
+        foreach (string annotationName in StoredProcedureAnnotationNames)
+        {
+            if (entityType.FindAnnotation(annotationName)?.Value is IStoredProcedure procedure)
+            {
+                throw new NotSupportedException(
+                    $"DotRocks EF Core does not support stored procedure '{procedure.Name}' mapped to entity type '{entityType.DisplayName()}'; SaveChanges cannot run stored procedures."
+                );
+            }
+        }
+
         // Keyless entities are read-only query types; every write-safety rule below applies only
         // to keyed (writable) entities. Single-column and composite primary keys are both
         // supported — StarRocks PRIMARY KEY tables natively support multi-column keys, and the
@@ -150,6 +179,16 @@ internal sealed class DotRocksModelValidator(
         if (entityType.GetCheckConstraints().Any())
         {
             throw CreateUnsupportedConstraintException(entityType, "check constraints");
+        }
+
+        // Checked after the constraints above: EF creates an index for every foreign key, and
+        // the foreign key is the clearer refusal. An index itself has no StarRocks equivalent
+        // and could not be created by a migration.
+        foreach (IIndex index in entityType.GetIndexes())
+        {
+            throw new NotSupportedException(
+                $"DotRocks EF Core does not support index '{index.GetDatabaseName()}' on entity type '{entityType.DisplayName()}'; StarRocks has no equivalent of an EF index, so a migration could not create it."
+            );
         }
 
         foreach (IProperty property in entityType.GetProperties())

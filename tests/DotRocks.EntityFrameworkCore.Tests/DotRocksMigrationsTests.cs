@@ -778,6 +778,10 @@ public sealed class DotRocksMigrationsTests
                 "TRUNCATE TABLE"
             },
             {
+                new AlterTableOperation { Name = "widgets", Schema = "unit_db" },
+                "ALTER TABLE"
+            },
+            {
                 new SqlOperation { Sql = "SELECT 1;\nTRUNCATE TABLE `widgets`" },
                 "TRUNCATE TABLE"
             },

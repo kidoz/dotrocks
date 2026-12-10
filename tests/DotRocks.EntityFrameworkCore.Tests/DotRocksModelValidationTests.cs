@@ -99,6 +99,42 @@ public sealed class DotRocksModelValidationTests
         Assert.Contains("check constraints", exception.Message, StringComparison.Ordinal);
     }
 
+    // StarRocks has no equivalent of an EF index, no sequences, and SaveChanges cannot run stored
+    // procedures. Each would only fail when a migration is produced, so the model is refused.
+    [Fact]
+    public void Index_ThrowsNotSupportedException()
+    {
+        using var context = CreateContext<IndexContext>();
+
+        NotSupportedException exception = Assert.Throws<NotSupportedException>(() => context.Model);
+
+        Assert.Contains("index 'IX_Entities_Code'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Sequence_ThrowsNotSupportedException()
+    {
+        using var context = CreateContext<SequenceContext>();
+
+        NotSupportedException exception = Assert.Throws<NotSupportedException>(() => context.Model);
+
+        Assert.Contains("sequence 'OrderNumbers'", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void StoredProcedureMapping_ThrowsNotSupportedException()
+    {
+        using var context = CreateContext<StoredProcedureContext>();
+
+        NotSupportedException exception = Assert.Throws<NotSupportedException>(() => context.Model);
+
+        Assert.Contains(
+            "stored procedure 'InsertEntity'",
+            exception.Message,
+            StringComparison.Ordinal
+        );
+    }
+
     [Fact]
     public void CompositeKey_ValidatesAndKeepsAllKeyProperties()
     {
@@ -784,6 +820,57 @@ public sealed class DotRocksModelValidationTests
                 .Entity<CodedEntity>()
                 .ToTable(table => table.HasCheckConstraint("CK_code", "`Code` <> ''"));
         }
+    }
+
+    [SuppressMessage(
+        "Performance",
+        "CA1812:Avoid uninstantiated internal classes",
+        Justification = "The test methods instantiate this nested context through reflection."
+    )]
+    private sealed class IndexContext(DbContextOptions<IndexContext> options) : DbContext(options)
+    {
+        public DbSet<CodedEntity> Entities => Set<CodedEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder)
+        {
+            modelBuilder.Entity<CodedEntity>().HasKey(entity => entity.Id);
+            modelBuilder.Entity<CodedEntity>().Property(entity => entity.Id).ValueGeneratedNever();
+            modelBuilder.Entity<CodedEntity>().HasIndex(entity => entity.Code);
+        }
+    }
+
+    [SuppressMessage(
+        "Performance",
+        "CA1812:Avoid uninstantiated internal classes",
+        Justification = "The test methods instantiate this nested context through reflection."
+    )]
+    private sealed class SequenceContext(DbContextOptions<SequenceContext> options)
+        : DbContext(options)
+    {
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.HasSequence<int>("OrderNumbers");
+    }
+
+    [SuppressMessage(
+        "Performance",
+        "CA1812:Avoid uninstantiated internal classes",
+        Justification = "The test methods instantiate this nested context through reflection."
+    )]
+    private sealed class StoredProcedureContext(DbContextOptions<StoredProcedureContext> options)
+        : DbContext(options)
+    {
+        public DbSet<CodedEntity> Entities => Set<CodedEntity>();
+
+        protected override void OnModelCreating(ModelBuilder modelBuilder) =>
+            modelBuilder.Entity<CodedEntity>(entity =>
+                entity.InsertUsingStoredProcedure(
+                    "InsertEntity",
+                    procedure =>
+                        procedure
+                            .HasParameter(stored => stored.Code)
+                            .HasResultColumn(stored => stored.Id)
+                )
+            );
     }
 
     [SuppressMessage(
