@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
@@ -8,6 +9,7 @@ using System.Text;
 using DotRocks.Data.Diagnostics;
 using DotRocks.Data.Pooling;
 using DotRocks.Data.Protocol.Handshake;
+using DotRocks.Data.Protocol.Results;
 
 namespace DotRocks.Data.Loading;
 
@@ -222,9 +224,20 @@ public sealed class DotRocksStreamLoadClient : IDisposable
             { EffectiveVersion.IsStarRocks: true, SupportsMultiTableStreamLoadTransaction: false }
         )
         {
-            throw new DotRocksStreamLoadException(
-                $"Multi-table Stream Load transactions require StarRocks 4.0 or later; the effective StarRocks version is '{capabilities.EffectiveVersion.Raw}'. Use single-table transactions on this server."
+            // The version text comes from the server. The message, which flows into logs
+            // implicitly, names the parsed numbers; the raw text is kept for deliberate
+            // inspection, with the characters removed that could forge or disguise output.
+            DotRocksServerVersion version = capabilities.EffectiveVersion;
+            var exception = new DotRocksStreamLoadException(
+                string.Create(
+                    CultureInfo.InvariantCulture,
+                    $"Multi-table Stream Load transactions require StarRocks 4.0 or later; the effective StarRocks version is {version.Major}.{version.Minor}.{version.Patch}. Use single-table transactions on this server."
+                )
             );
+            exception.Data["DotRocks.ServerMessage"] = ResultPacket.SanitizeServerMessage(
+                version.Raw
+            );
+            throw exception;
         }
     }
 
@@ -861,6 +874,8 @@ public sealed class DotRocksStreamLoadClient : IDisposable
 
     // True when the connect target is the operator-configured endpoint host (which is trusted and
     // exempt from SSRF vetting). Internal so the exemption is unit-testable without a real socket.
+    // The callback reports an IPv6 literal with brackets while Uri.DnsSafeHost omits them, so two
+    // literals are compared as addresses rather than as text.
     internal bool IsConfiguredEndpointHost(string host)
     {
         string configured = _options.StreamLoadEndpoint.DnsSafeHost;

@@ -2453,6 +2453,52 @@ public sealed class DotRocksStreamLoadClientTests
         Assert.Null(handler.Request);
     }
 
+    [Fact]
+    public async Task BeginTransactionAsync_MultiTableOnOlderServer_KeepsRawVersionTextOutOfTheMessage()
+    {
+        // A hostile or broken server can put arbitrary text into its version string.
+        const string rawVersion = "5.7.99-StarRocks-3.5.4\r\nFAKE LOG ENTRY\u001b[31m";
+        using var handler = new RecordingHandler(
+            static (_, _) => Task.FromResult(TransactionResponse())
+        );
+        using var httpClient = new HttpClient(handler);
+        using DotRocksStreamLoadClient client = CreateClient(
+            httpClient,
+            (_, _) =>
+                ValueTask.FromResult<DotRocksServerCapabilities?>(
+                    DotRocksServerCapabilities.For(DotRocksServerVersion.Parse(rawVersion))
+                )
+        );
+
+        DotRocksStreamLoadException exception = await Assert
+            .ThrowsAsync<DotRocksStreamLoadException>(async () =>
+                await client
+                    .BeginTransactionAsync(
+                        "warehouse",
+                        "events",
+                        new DotRocksStreamLoadTransactionOptions
+                        {
+                            Label = "tx_label",
+                            IsMultiTable = true,
+                        },
+                        TestContext.Current.CancellationToken
+                    )
+                    .ConfigureAwait(true)
+            )
+            .ConfigureAwait(true);
+
+        // The message carries the parsed numbers only; raw server text is opt-in diagnostic data.
+        Assert.Contains("version is 3.5.4", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("5.7.99", exception.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("FAKE LOG ENTRY", exception.ToString(), StringComparison.Ordinal);
+        string? rawDetail = Assert.IsType<string>(exception.Data["DotRocks.ServerMessage"]);
+        Assert.Contains("5.7.99-StarRocks-3.5.4", rawDetail, StringComparison.Ordinal);
+        Assert.Contains("FAKE LOG ENTRY", rawDetail, StringComparison.Ordinal);
+        Assert.DoesNotContain("\r", rawDetail, StringComparison.Ordinal);
+        Assert.DoesNotContain("\u001b", rawDetail, StringComparison.Ordinal);
+        Assert.Null(handler.Request);
+    }
+
     private static DotRocksStreamLoadClient CreateClientWithCompatibilityLevel(
         HttpClient httpClient,
         string compatibilityLevel
