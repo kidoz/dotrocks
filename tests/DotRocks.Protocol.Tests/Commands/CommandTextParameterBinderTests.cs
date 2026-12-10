@@ -100,6 +100,107 @@ public sealed class CommandTextParameterBinderTests
         Assert.Contains("@unused", exception.Message, StringComparison.Ordinal);
     }
 
+    // StarRocks executes every ';'-separated statement of one query while DotRocks reads back a
+    // single result, so a second statement must be refused before anything reaches the wire. A ';'
+    // is a separator unless only whitespace and complete comments follow it, which is exactly what
+    // StarRocks skips before end of input.
+    [Theory]
+    [InlineData("SELECT @p; USE other")]
+    [InlineData("SELECT @p;SET query_timeout = 1")]
+    [InlineData("INSERT INTO t VALUES (@p); EXECUTE AS alice WITH NO REVERT")]
+    [InlineData("SELECT @p;;")]
+    [InlineData("SELECT @p;\u00a0USE other")]
+    [InlineData("SELECT @p; #\nUSE other")]
+    [InlineData("-- ;\n# ;\nSELECT @p")]
+    [InlineData("SELECT @p # ; USE other")]
+    [InlineData("SELECT @p; /* trivia */ USE other")]
+    [InlineData("SELECT @p; /* unterminated")]
+    [InlineData("-- ; in a comment\nSELECT @p; USE other")]
+    [InlineData("/* ; */ SELECT @p; USE other")]
+    [InlineData("SELECT 'a;b', @p; USE other")]
+    [InlineData("SELECT `a;b`, \"c;d\", @p; USE other")]
+    public void Bind_RejectsMultipleStatements(string sql)
+    {
+        using var command = new DotRocksCommand();
+        Add(command, "p", 7);
+
+        NotSupportedException bindException = Assert.Throws<NotSupportedException>(() =>
+            CommandTextParameterBinder.Bind(sql, command.Parameters)
+        );
+        NotSupportedException prepareException = Assert.Throws<NotSupportedException>(() =>
+            CommandTextParameterBinder.Prepare(sql, command.Parameters)
+        );
+
+        Assert.Contains("Multi-statement", bindException.Message, StringComparison.Ordinal);
+        Assert.Contains("Multi-statement", prepareException.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("SELECT @p", "SELECT 7")]
+    [InlineData("SELECT @p;", "SELECT 7;")]
+    [InlineData("SELECT @p ; \r\n\t", "SELECT 7 ; \r\n\t")]
+    [InlineData("SELECT @p;\u00a0\u3000", "SELECT 7;\u00a0\u3000")]
+    [InlineData("SELECT @p; -- trailing comment", "SELECT 7; -- trailing comment")]
+    [InlineData("SELECT @p; /* trivia */ -- USE other", "SELECT 7; /* trivia */ -- USE other")]
+    [InlineData(
+        "SELECT @p;\n/* trailing\ncomment */\n-- last line",
+        "SELECT 7;\n/* trailing\ncomment */\n-- last line"
+    )]
+    [InlineData("INSERT INTO t VALUES ('a;b', @p);", "INSERT INTO t VALUES ('a;b', 7);")]
+    [InlineData("SELECT `a;b`, \"c;d\", @p", "SELECT `a;b`, \"c;d\", 7")]
+    [InlineData("SELECT @p -- a;b", "SELECT 7 -- a;b")]
+    [InlineData("SELECT @p /* a;b */", "SELECT 7 /* a;b */")]
+    [InlineData("/* ; */ SELECT @p", "/* ; */ SELECT 7")]
+    [InlineData("-- ;\n# note\nSELECT @p", "-- ;\n# note\nSELECT 7")]
+    public void Bind_AllowsASingleStatement(string sql, string expected)
+    {
+        using var command = new DotRocksCommand();
+        Add(command, "p", 7);
+
+        Assert.Equal(expected, CommandTextParameterBinder.Bind(sql, command.Parameters));
+        Assert.Equal(
+            expected,
+            CommandTextParameterBinder.BindPrepared(
+                CommandTextParameterBinder.Prepare(sql, command.Parameters),
+                command.Parameters
+            )
+        );
+    }
+
+    [Fact]
+    public void Bind_RejectsMultipleStatementsForParameterlessCommands()
+    {
+        using var command = new DotRocksCommand { CommandText = "SELECT 1; USE other" };
+
+        Assert.Throws<NotSupportedException>(() =>
+            CommandTextParameterBinder.Bind(command.CommandText, command.Parameters)
+        );
+    }
+
+    [Theory]
+    [InlineData("CREATE TABLE a (id INT)", new[] { "CREATE TABLE a (id INT)" })]
+    [InlineData("CREATE TABLE a (id INT);", new[] { "CREATE TABLE a (id INT)" })]
+    [InlineData(
+        "DROP TABLE a;\nCREATE TABLE b (id INT);\n-- done\n/* note */",
+        new[] { "DROP TABLE a", "CREATE TABLE b (id INT)" }
+    )]
+    [InlineData("/* setup */; CREATE TABLE b (id INT);;", new[] { "CREATE TABLE b (id INT)" })]
+    [InlineData(
+        "INSERT INTO t VALUES ('a;b'); UPDATE t SET c = ';' WHERE x = \"a;b\"",
+        new[] { "INSERT INTO t VALUES ('a;b')", "UPDATE t SET c = ';' WHERE x = \"a;b\"" }
+    )]
+    [InlineData(
+        "-- ; note\nCREATE TABLE b (id INT)",
+        new[] { "-- ; note\nCREATE TABLE b (id INT)" }
+    )]
+    [InlineData(
+        "CREATE TABLE b (id INT) #; DROP TABLE c",
+        new[] { "CREATE TABLE b (id INT) #", "DROP TABLE c" }
+    )]
+    [InlineData(";;", new string[0])]
+    public void SplitStatements_SplitsAtTopLevelSeparators(string sql, string[] expected) =>
+        Assert.Equal(expected, CommandTextParameterBinder.SplitStatements(sql));
+
     [Fact]
     public void Bind_RejectsDuplicateParameterNames()
     {

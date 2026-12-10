@@ -777,6 +777,10 @@ public sealed class DotRocksMigrationsTests
                 new SqlOperation { Sql = "TRUNCATE TABLE `widgets`" },
                 "TRUNCATE TABLE"
             },
+            {
+                new SqlOperation { Sql = "SELECT 1;\nTRUNCATE TABLE `widgets`" },
+                "TRUNCATE TABLE"
+            },
         };
 
     public static TheoryData<string, object, string> UnsupportedTableShapeAnnotations() =>
@@ -790,6 +794,85 @@ public sealed class DotRocksMigrationsTests
             { "DotRocks:SortKeyColumns", MissingColumn, "unknown column" },
             { "DotRocks:ReplicationNum", 0, "replication" },
         };
+
+    [Fact]
+    public void Generate_Sql_SplitsHandWrittenBatchesIntoOneCommandPerStatement()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+
+        // StarRocks executes every ';'-separated statement of one command while DotRocks reads back
+        // a single result, so a hand-written batch must not travel as one command.
+        var operation = new SqlOperation
+        {
+            Sql =
+                "/* setup */; DROP TABLE `a`;\nINSERT INTO `b` VALUES ('x;y'); -- done\n/* note */ UPDATE `c` SET `v` = 1;;",
+        };
+
+        Assert.Equal(
+            [
+                "DROP TABLE `a`;",
+                "INSERT INTO `b` VALUES ('x;y');",
+                "-- done\n/* note */ UPDATE `c` SET `v` = 1;",
+            ],
+            generator
+                .Generate([operation], model: null)
+                .Select(command => command.CommandText.Trim())
+        );
+    }
+
+    [Theory]
+    [InlineData("/* setup */; DROP TABLE `a`", "DROP TABLE `a`;")]
+    [InlineData("UPDATE `t` SET `v` = 1;;", "UPDATE `t` SET `v` = 1;")]
+    public void Generate_Sql_DropsEmptyStatementsAroundOneRealStatement(string sql, string expected)
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        var operation = new SqlOperation { Sql = sql };
+
+        MigrationCommand command = Assert.Single(generator.Generate([operation], model: null));
+
+        Assert.Equal(expected, command.CommandText.Trim());
+    }
+
+    [Fact]
+    public void Generate_Sql_KeepsSingleStatementTextAsOneCommand()
+    {
+        using var context = CreateContext();
+        var generator = context.GetService<IMigrationsSqlGenerator>();
+        const string sql = "-- note ; here\nSELECT `id` FROM `widgets` WHERE `name` = ';'";
+        var operation = new SqlOperation { Sql = sql, SuppressTransaction = true };
+
+        IReadOnlyList<MigrationCommand> commands = generator.Generate([operation], model: null);
+
+        Assert.Equal(sql, Assert.Single(commands).CommandText.Trim());
+        Assert.True(commands[0].TransactionSuppressed);
+    }
+
+    // Counts ';' outside single-quoted literals: StarRocks would run one statement per count.
+    private static int CountStatementTerminators(string sql)
+    {
+        int count = 0;
+        bool quoted = false;
+        for (int index = 0; index < sql.Length; index++)
+        {
+            char current = sql[index];
+            if (current == '\\' && quoted)
+            {
+                index++;
+            }
+            else if (current == '\'')
+            {
+                quoted = !quoted;
+            }
+            else if (current == ';' && !quoted)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
 
     // Compares full DDL with line endings normalized so the golden strings are platform-stable.
     private static void AssertEqualDdl(string expected, string actual) =>

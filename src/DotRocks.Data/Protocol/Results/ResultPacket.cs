@@ -1,4 +1,5 @@
 using System.Text;
+using DotRocks.Data.Protocol;
 using DotRocks.Data.Protocol.Serialization;
 
 namespace DotRocks.Data.Protocol.Results;
@@ -17,6 +18,34 @@ internal static class ResultPacket
 
     public static bool IsEndOfResultSet(ReadOnlySpan<byte> payload) =>
         payload.Length > 0 && payload[0] == EofHeader && payload.Length < 9;
+
+    // SERVER_MORE_RESULTS_EXISTS: the server still holds further results for the same command.
+    private const ushort ServerMoreResultsExists = 0x0008;
+
+    private const string MoreResultsMessage =
+        "StarRocks returned more than one result set for a single command, which DotRocks does not support; execute one statement per command.";
+
+    /// <summary>
+    /// Throws when a result-set terminator (an EOF packet) reports further results for the same
+    /// command. DotRocks reads exactly one result, so the remaining packets would stay on the wire
+    /// and be misread as the next command's response; this fails the command instead and, being a
+    /// transport failure, retires the connection.
+    /// </summary>
+    public static void EnsureSingleResultTerminator(ReadOnlySpan<byte> payload)
+    {
+        // EOF packet: 0xFE header, warning count (2), status flags (2). A shorter packet carries
+        // no status flags and so cannot report further results.
+        if (payload.Length < 5)
+        {
+            return;
+        }
+
+        ushort statusFlags = (ushort)(payload[3] | (payload[4] << 8));
+        if ((statusFlags & ServerMoreResultsExists) != 0)
+        {
+            throw new UnsupportedProtocolException(MoreResultsMessage);
+        }
+    }
 
     public static DotRocksException ReadError(ReadOnlySpan<byte> payload, uint? connectionId)
     {
@@ -95,6 +124,10 @@ internal static class ResultPacket
         ulong lastInsertId = reader.ReadLengthEncodedInteger();
         ushort statusFlags = reader.Remaining >= 2 ? (ushort)reader.ReadFixedInteger(2) : (ushort)0;
         ushort warnings = reader.Remaining >= 2 ? (ushort)reader.ReadFixedInteger(2) : (ushort)0;
+        if ((statusFlags & ServerMoreResultsExists) != 0)
+        {
+            throw new UnsupportedProtocolException(MoreResultsMessage);
+        }
         long affectedRowsValue =
             affectedRows <= long.MaxValue
                 ? (long)affectedRows

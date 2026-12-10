@@ -1,5 +1,6 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using DotRocks.Data.Protocol.Commands;
 using DotRocks.EntityFrameworkCore.Metadata;
 using DotRocks.EntityFrameworkCore.Storage;
 using Microsoft.EntityFrameworkCore.Metadata;
@@ -129,16 +130,40 @@ internal sealed class DotRocksMigrationsSqlGenerator(
         MigrationCommandListBuilder builder
     )
     {
-        if (
-            operation
-                .Sql.TrimStart()
-                .StartsWith("TRUNCATE TABLE", StringComparison.OrdinalIgnoreCase)
-        )
+        IReadOnlyList<string> statements = CommandTextParameterBinder.SplitStatements(
+            operation.Sql
+        );
+        foreach (string statement in statements)
         {
-            throw CreateUnsupportedMigrationOperationException("TRUNCATE TABLE");
+            if (
+                statement
+                    .TrimStart()
+                    .StartsWith("TRUNCATE TABLE", StringComparison.OrdinalIgnoreCase)
+            )
+            {
+                throw CreateUnsupportedMigrationOperationException("TRUNCATE TABLE");
+            }
         }
 
-        base.Generate(operation, model, builder);
+        // A lone statement without another terminator is emitted exactly as written. Otherwise,
+        // use the split text so empty and comment-only statements do not reach StarRocks.
+        if (
+            statements.Count == 1
+            && !CommandTextParameterBinder.ContainsStatementSeparator(operation.Sql)
+        )
+        {
+            builder.Append(operation.Sql);
+            EndStatement(builder, suppressTransaction: operation.SuppressTransaction);
+            return;
+        }
+
+        // StarRocks executes every ';'-separated statement of one command while DotRocks reads back
+        // a single result, so a hand-written batch travels as one command per statement.
+        foreach (string statement in statements)
+        {
+            builder.Append(statement).AppendLine(";");
+            EndStatement(builder, suppressTransaction: operation.SuppressTransaction);
+        }
     }
 
     protected override void ColumnDefinition(

@@ -248,7 +248,7 @@ public sealed class DotRocksCommand : DbCommand
 
         _connection.ValidateCommandTransaction((DotRocksTransaction?)_transaction);
         bool serverPrepared = _parameterMode == DotRocksParameterMode.ServerPrepared;
-        string commandText = serverPrepared ? CommandText : BindCommandText();
+        string commandText = serverPrepared ? ServerPreparedCommandText() : BindCommandText();
         var scope = new ActiveOperationScope(
             _activeOperationGate,
             CommandTimeout,
@@ -358,7 +358,7 @@ public sealed class DotRocksCommand : DbCommand
         // Server-prepared statements use positional `?` placeholders, so the raw command text is
         // sent to COM_STMT_PREPARE and values are bound positionally. The text path tokenizes
         // named `@` parameters and inlines safely-formatted literals.
-        string commandText = serverPrepared ? CommandText : BindCommandText();
+        string commandText = serverPrepared ? ServerPreparedCommandText() : BindCommandText();
         var scope = new ActiveOperationScope(
             _activeOperationGate,
             CommandTimeout,
@@ -531,6 +531,14 @@ public sealed class DotRocksCommand : DbCommand
 
         _preparedCommand = null;
         return CommandTextParameterBinder.Bind(CommandText, _parameters);
+    }
+
+    // Server-prepared text bypasses the named-parameter binder, so the one-statement rule has to
+    // be applied to it here as well.
+    private string ServerPreparedCommandText()
+    {
+        CommandTextParameterBinder.EnsureSingleStatement(CommandText);
+        return CommandText;
     }
 
     private void EnsureTextCommand()

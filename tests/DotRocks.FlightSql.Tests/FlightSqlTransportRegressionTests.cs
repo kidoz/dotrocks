@@ -307,7 +307,6 @@ public sealed partial class FlightSqlTransportTests
     [Theory]
     [InlineData("INSERT INTO unavailable_discovery VALUES (1)")]
     [InlineData("UPDATE unavailable_discovery SET value = 1")]
-    [InlineData("SELECT 1; INSERT INTO unavailable_discovery VALUES (1)")]
     [InlineData("SELECT 1 INTO OUTFILE 'unavailable_discovery'")]
     [SuppressMessage(
         "Security",
@@ -342,6 +341,38 @@ public sealed partial class FlightSqlTransportTests
                 sql.StartsWith("INSERT", StringComparison.Ordinal) ? 1 : 0,
                 GetQueryCapture(host).CommittedWrites
             );
+        }
+        finally
+        {
+            await host.StopAsync(token).ConfigureAwait(true);
+        }
+    }
+
+    // StarRocks executes every ';'-separated statement of one Flight SQL command as well, so the
+    // one-statement rule holds on this transport and applies before anything is sent.
+    [Fact]
+    public async Task MultiStatementText_IsRejectedBeforeReachingTheTransport()
+    {
+        using IHost host = CreateHost();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await host.StartAsync(token).ConfigureAwait(true);
+        try
+        {
+            await using var connection = CreateFallbackConnection(
+                host,
+                DotRocksFlightSqlFallbackMode.ReadQueries
+            );
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT 1; INSERT INTO unavailable_discovery VALUES (1)";
+
+            NotSupportedException exception = await Assert
+                .ThrowsAsync<NotSupportedException>(() => command.ExecuteReaderAsync(token))
+                .ConfigureAwait(true);
+
+            Assert.Contains("Multi-statement", exception.Message, StringComparison.Ordinal);
+            Assert.Empty(GetQueryCapture(host).LastQuery);
+            Assert.Equal(0, GetQueryCapture(host).CommittedWrites);
         }
         finally
         {

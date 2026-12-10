@@ -131,25 +131,38 @@ internal sealed class FakeStarRocksServer : IDisposable
     /// <summary>Reads one command packet, replies OK, and returns the command's SQL text.</summary>
     public static async Task<string> ReadCommandAndReplyOkAsync(NetworkStream stream)
     {
-        var reader = new PacketReader(stream);
-        reader.ResetSequence(0);
-        byte[] payload = await reader
-            .ReadPayloadAsync(TestContext.Current.CancellationToken)
+        (string commandText, PacketWriter writer) = await ReadCommandAsync(stream)
             .ConfigureAwait(true);
-        var writer = new PacketWriter(stream);
-        writer.ResetSequence(reader.SequenceId);
         await writer
             .WritePayloadAsync(StarRocksPacketFactory.Ok(), TestContext.Current.CancellationToken)
             .ConfigureAwait(true);
-
-        // COM_QUERY payload is a 0x03 command byte followed by the SQL text.
-        return Encoding.UTF8.GetString(payload.AsSpan(1));
+        return commandText;
     }
 
     /// <summary>
-    /// Reads one command packet, replies with an ERR packet, and returns the command's SQL text.
+    /// Reads one command packet and answers it the way StarRocks answers multi-statement text
+    /// whose first statement returns no rows: an OK packet carrying SERVER_MORE_RESULTS_EXISTS
+    /// followed by the second statement's own OK packet.
     /// </summary>
-    public static async Task<string> ReadCommandAndReplyErrorAsync(NetworkStream stream)
+    public static async Task<string> ReadCommandAndReplyOkWithMoreResultsAsync(NetworkStream stream)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (string commandText, PacketWriter writer) = await ReadCommandAsync(stream)
+            .ConfigureAwait(true);
+        await writer
+            .WritePayloadAsync(
+                StarRocksPacketFactory.Ok(statusFlags: StarRocksPacketFactory.MoreResultsStatus),
+                ct
+            )
+            .ConfigureAwait(true);
+        await writer.WritePayloadAsync(StarRocksPacketFactory.Ok(), ct).ConfigureAwait(true);
+        return commandText;
+    }
+
+    /// <summary>Reads one command packet and returns its SQL text with a writer positioned for the reply.</summary>
+    private static async Task<(string CommandText, PacketWriter Writer)> ReadCommandAsync(
+        NetworkStream stream
+    )
     {
         var reader = new PacketReader(stream);
         reader.ResetSequence(0);
@@ -158,13 +171,25 @@ internal sealed class FakeStarRocksServer : IDisposable
             .ConfigureAwait(true);
         var writer = new PacketWriter(stream);
         writer.ResetSequence(reader.SequenceId);
+
+        // COM_QUERY payload is a 0x03 command byte followed by the SQL text.
+        return (Encoding.UTF8.GetString(payload.AsSpan(1)), writer);
+    }
+
+    /// <summary>
+    /// Reads one command packet, replies with an ERR packet, and returns the command's SQL text.
+    /// </summary>
+    public static async Task<string> ReadCommandAndReplyErrorAsync(NetworkStream stream)
+    {
+        (string commandText, PacketWriter writer) = await ReadCommandAsync(stream)
+            .ConfigureAwait(true);
         await writer
             .WritePayloadAsync(
                 StarRocksPacketFactory.Error("Unknown column 'broken'"),
                 TestContext.Current.CancellationToken
             )
             .ConfigureAwait(true);
-        return Encoding.UTF8.GetString(payload.AsSpan(1));
+        return commandText;
     }
 
     /// <summary>
@@ -180,6 +205,29 @@ internal sealed class FakeStarRocksServer : IDisposable
         (string commandText, PacketWriter writer) = await ReadCommandAndReplyRowsAsync(stream, rows)
             .ConfigureAwait(true);
         await writer.WritePayloadAsync(StarRocksPacketFactory.Eof(), ct).ConfigureAwait(true);
+        return commandText;
+    }
+
+    /// <summary>
+    /// Reads one command packet and answers it the way StarRocks answers multi-statement text
+    /// whose first statement is a query: the result set, an EOF carrying
+    /// SERVER_MORE_RESULTS_EXISTS, and then the second statement's OK packet.
+    /// </summary>
+    public static async Task<string> ReadCommandAndReplyResultSetWithMoreResultsAsync(
+        NetworkStream stream,
+        params string[] rows
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        (string commandText, PacketWriter writer) = await ReadCommandAndReplyRowsAsync(stream, rows)
+            .ConfigureAwait(true);
+        await writer
+            .WritePayloadAsync(
+                StarRocksPacketFactory.Eof(StarRocksPacketFactory.MoreResultsStatus),
+                ct
+            )
+            .ConfigureAwait(true);
+        await writer.WritePayloadAsync(StarRocksPacketFactory.Ok(), ct).ConfigureAwait(true);
         return commandText;
     }
 
@@ -224,12 +272,8 @@ internal sealed class FakeStarRocksServer : IDisposable
     )> ReadCommandAndReplyRowsAsync(NetworkStream stream, string[] rows)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
-        var reader = new PacketReader(stream);
-        reader.ResetSequence(0);
-        byte[] payload = await reader.ReadPayloadAsync(ct).ConfigureAwait(true);
-
-        var writer = new PacketWriter(stream);
-        writer.ResetSequence(reader.SequenceId);
+        (string commandText, PacketWriter writer) = await ReadCommandAsync(stream)
+            .ConfigureAwait(true);
         await writer.WritePayloadAsync(new byte[] { 0x01 }, ct).ConfigureAwait(true); // column count
         await writer
             .WritePayloadAsync(StarRocksPacketFactory.ColumnDefinition("value"), ct)
@@ -242,7 +286,7 @@ internal sealed class FakeStarRocksServer : IDisposable
                 .ConfigureAwait(true);
         }
 
-        return (Encoding.UTF8.GetString(payload.AsSpan(1)), writer);
+        return (commandText, writer);
     }
 
     /// <summary>Authenticates the connection and then keeps it idle briefly.</summary>

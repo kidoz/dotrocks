@@ -123,6 +123,102 @@ public sealed class ReviewRegressionTests
         }
     }
 
+    // StarRocks executes every ';'-separated statement of one query even though DotRocks never
+    // negotiates CLIENT_MULTI_STATEMENTS, and only the first result is read back. These forms all
+    // reach the server as two statements unless the driver refuses them first: '#' and backslash
+    // are discarded by the StarRocks lexer rather than treated as comment or escape characters.
+    [Theory]
+    [InlineData(DotRocksParameterMode.Auto, "SELECT 1; USE information_schema")]
+    [InlineData(DotRocksParameterMode.Auto, "SELECT 1 #; USE information_schema")]
+    [InlineData(DotRocksParameterMode.Auto, "SELECT 1 \\; USE information_schema")]
+    [InlineData(DotRocksParameterMode.Auto, "SELECT 1;;")]
+    [InlineData(DotRocksParameterMode.Auto, "SELECT 1; /* trailing")]
+    [InlineData(DotRocksParameterMode.ServerPrepared, "SELECT 1; USE information_schema")]
+    [InlineData(DotRocksParameterMode.ServerPrepared, "SELECT 1 #; USE information_schema")]
+    [SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "Both branches are fixed test SQL literals."
+    )]
+    public async Task MultiStatementText_IsRejectedBeforeReachingStarRocks(
+        DotRocksParameterMode mode,
+        string sql
+    )
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        string database = StarRocksIntegrationDatabaseFixture.TransactionDatabaseName;
+        var builder = new DotRocksConnectionStringBuilder(
+            IntegrationTestEnvironment.ConnectionString
+        )
+        {
+            Database = database,
+            Pooling = false,
+        };
+        using var connection = new DotRocksConnection(builder.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.ParameterMode = mode;
+        command.CommandText = sql;
+
+        NotSupportedException exception = await Assert
+            .ThrowsAsync<NotSupportedException>(() => command.ExecuteReaderAsync(token))
+            .ConfigureAwait(true);
+
+        Assert.Contains("Multi-statement", exception.Message, StringComparison.Ordinal);
+        // Nothing reached the server, so the session is untouched and the connection still works.
+        Assert.Equal(
+            database,
+            await ScalarTextAsync(connection, "SELECT DATABASE()", token).ConfigureAwait(true)
+        );
+        command.CommandText = "SELECT 1";
+        Assert.Equal(
+            1,
+            Convert.ToInt32(
+                await command.ExecuteScalarAsync(token).ConfigureAwait(true),
+                System.Globalization.CultureInfo.InvariantCulture
+            )
+        );
+    }
+
+    [Theory]
+    [InlineData("SELECT 1;")]
+    [InlineData("SELECT 1; -- trailing comment")]
+    [InlineData("SELECT 1;\n/* trailing\ncomment */")]
+    [InlineData("SELECT 1;\r\n\t")]
+    [SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "The SQL comes from fixed InlineData cases."
+    )]
+    public async Task TerminatedSingleStatement_ReachesStarRocks(string sql)
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.CommandText = sql;
+
+        Assert.Equal(
+            1,
+            Convert.ToInt32(
+                await command.ExecuteScalarAsync(token).ConfigureAwait(true),
+                System.Globalization.CultureInfo.InvariantCulture
+            )
+        );
+    }
+
+    private static async Task<string> ScalarTextAsync(
+        DotRocksConnection connection,
+        string sql,
+        CancellationToken token
+    ) =>
+        Convert.ToString(
+            await ScalarAsync(connection, sql, token).ConfigureAwait(true),
+            System.Globalization.CultureInfo.InvariantCulture
+        ) ?? string.Empty;
+
     [SuppressMessage(
         "Security",
         "CA2100:Review SQL queries for security vulnerabilities",

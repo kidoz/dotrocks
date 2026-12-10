@@ -27,6 +27,8 @@ internal static class CommandTextParameterBinder
         ArgumentNullException.ThrowIfNull(commandText);
         ArgumentNullException.ThrowIfNull(parameters);
 
+        EnsureSingleStatement(commandText);
+
         Dictionary<string, DbParameter> parameterMap = BuildParameterMap(parameters);
         var referencedParameters = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var segments = new List<CommandTextSegment>();
@@ -280,27 +282,189 @@ internal static class CommandTextParameterBinder
         return normalized;
     }
 
-    private static void SkipQuotedRegion(
+    /// <summary>
+    /// Rejects command text that carries more than one statement.
+    /// </summary>
+    /// <remarks>
+    /// StarRocks executes every <c>;</c>-separated statement of one query even though DotRocks never
+    /// negotiates <c>CLIENT_MULTI_STATEMENTS</c>, and only the first statement's result is read
+    /// back. The trailing statements would run unseen and leave their responses on the wire, where
+    /// the next command would misread them. A single terminating <c>;</c> is accepted.
+    /// </remarks>
+    internal static void EnsureSingleStatement(string commandText)
+    {
+        if (ContainsStatementSeparator(commandText))
+        {
+            throw new NotSupportedException(
+                "Multi-statement command text is not supported. StarRocks would execute every ';'-separated statement while DotRocks reads back a single result; execute one statement per command."
+            );
+        }
+    }
+
+    /// <summary>
+    /// True when a <c>;</c> outside strings, quoted identifiers, and comments separates two
+    /// statements, that is, when another statement or a further terminator follows it.
+    /// </summary>
+    internal static bool ContainsStatementSeparator(string commandText)
+    {
+        if (!commandText.Contains(';', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // The fast check above only tells that a ';' exists somewhere; it may sit inside a literal.
+        for (
+            int separator = IndexOfStatementSeparator(commandText, 0);
+            separator >= 0;
+            separator = IndexOfStatementSeparator(commandText, separator + 1)
+        )
+        {
+            if (!IsFollowedByTriviaOnly(commandText, separator + 1))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /// <summary>
+    /// Splits command text into its statements at top-level <c>;</c> characters. Terminators are
+    /// dropped, and fragments that hold only whitespace or comments are left out because StarRocks
+    /// has nothing to execute for them. Text without a top-level terminator is returned as is.
+    /// </summary>
+    internal static IReadOnlyList<string> SplitStatements(string commandText)
+    {
+        ArgumentNullException.ThrowIfNull(commandText);
+
+        if (!commandText.Contains(';', StringComparison.Ordinal))
+        {
+            return [commandText];
+        }
+
+        var statements = new List<string>();
+        int statementStart = 0;
+        for (
+            int separator = IndexOfStatementSeparator(commandText, statementStart);
+            separator >= 0;
+            separator = IndexOfStatementSeparator(commandText, separator + 1)
+        )
+        {
+            AddStatement(statements, commandText, statementStart, separator);
+            statementStart = separator + 1;
+        }
+
+        AddStatement(statements, commandText, statementStart, commandText.Length);
+        return statements;
+    }
+
+    private static void AddStatement(
+        List<string> statements,
         string commandText,
+        int start,
+        int end
+    )
+    {
+        ReadOnlySpan<char> statement = commandText.AsSpan(start, end - start).Trim();
+        if (!statement.IsEmpty && !IsFollowedByTriviaOnly(statement, 0))
+        {
+            statements.Add(statement.ToString());
+        }
+    }
+
+    // Returns the next ';' outside strings, quoted identifiers, and comments at or after `start`,
+    // or -1. These are the quoting and comment rules of Prepare, so the two cannot drift.
+    private static int IndexOfStatementSeparator(string commandText, int start)
+    {
+        for (int index = start; index < commandText.Length; index++)
+        {
+            char current = commandText[index];
+            if (current == '\'' || current == '"')
+            {
+                SkipQuotedRegion(commandText, ref index, current, backslashEscapes: true);
+            }
+            else if (current == '`')
+            {
+                SkipQuotedRegion(commandText, ref index, '`', backslashEscapes: false);
+            }
+            else if (current == '-' && IsNext(commandText, index, '-'))
+            {
+                SkipLineComment(commandText, ref index);
+            }
+            else if (current == '/' && IsNext(commandText, index, '*'))
+            {
+                SkipBlockComment(commandText, ref index);
+            }
+            else if (current == ';')
+            {
+                return index;
+            }
+        }
+
+        return -1;
+    }
+
+    // True when nothing but whitespace and complete comments follows `start`. StarRocks skips
+    // exactly those before end of input, so any other character after a ';' starts a second
+    // statement there.
+    private static bool IsFollowedByTriviaOnly(ReadOnlySpan<char> text, int start)
+    {
+        for (int index = start; index < text.Length; index++)
+        {
+            char current = text[index];
+            if (char.IsWhiteSpace(current))
+            {
+                continue;
+            }
+
+            if (current == '-' && IsNext(text, index, '-'))
+            {
+                SkipLineComment(text, ref index);
+                continue;
+            }
+
+            if (current == '/' && IsNext(text, index, '*'))
+            {
+                // An unterminated comment is malformed text, not trivia.
+                int commentEnd = text[(index + 2)..].IndexOf("*/", StringComparison.Ordinal);
+                if (commentEnd < 0)
+                {
+                    return false;
+                }
+
+                commentEnd += index + 2;
+
+                index = commentEnd + 1;
+                continue;
+            }
+
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void SkipQuotedRegion(
+        ReadOnlySpan<char> text,
         ref int index,
         char quote,
         bool backslashEscapes
     )
     {
-        while (++index < commandText.Length)
+        while (++index < text.Length)
         {
-            if (backslashEscapes && commandText[index] == '\\' && index + 1 < commandText.Length)
+            if (backslashEscapes && text[index] == '\\' && index + 1 < text.Length)
             {
                 index++;
                 continue;
             }
 
-            if (commandText[index] != quote)
+            if (text[index] != quote)
             {
                 continue;
             }
 
-            if (IsNext(commandText, index, quote))
+            if (IsNext(text, index, quote))
             {
                 index++;
                 continue;
@@ -310,23 +474,23 @@ internal static class CommandTextParameterBinder
         }
     }
 
-    private static void SkipLineComment(string commandText, ref int index)
+    private static void SkipLineComment(ReadOnlySpan<char> text, ref int index)
     {
-        while (++index < commandText.Length)
+        while (++index < text.Length)
         {
-            if (commandText[index] == '\n')
+            if (text[index] == '\n')
             {
                 break;
             }
         }
     }
 
-    private static void SkipBlockComment(string commandText, ref int index)
+    private static void SkipBlockComment(ReadOnlySpan<char> text, ref int index)
     {
         index++;
-        while (++index < commandText.Length)
+        while (++index < text.Length)
         {
-            if (commandText[index] == '*' && IsNext(commandText, index, '/'))
+            if (text[index] == '*' && IsNext(text, index, '/'))
             {
                 index++;
                 break;
@@ -334,8 +498,8 @@ internal static class CommandTextParameterBinder
         }
     }
 
-    private static bool IsNext(string value, int index, char expected) =>
-        index + 1 < value.Length && value[index + 1] == expected;
+    private static bool IsNext(ReadOnlySpan<char> text, int index, char expected) =>
+        index + 1 < text.Length && text[index + 1] == expected;
 
     private static bool IsParameterNameStart(char value) =>
         value is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or '_';

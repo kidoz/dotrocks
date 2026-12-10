@@ -93,14 +93,20 @@ internal static class StarRocksPacketFactory
         return writer.ToArray();
     }
 
-    /// <summary>Builds an OK payload: affected rows, last insert id 0, autocommit, no warnings.</summary>
-    public static byte[] Ok(ulong affectedRows = 0)
+    /// <summary>
+    /// Autocommit plus SERVER_MORE_RESULTS_EXISTS (0x0008): the status a server reports for a
+    /// non-final statement of multi-statement command text.
+    /// </summary>
+    public const ushort MoreResultsStatus = 0x0002 | 0x0008;
+
+    /// <summary>Builds an OK payload: affected rows, last insert id 0, and the given status flags.</summary>
+    public static byte[] Ok(ulong affectedRows = 0, ushort statusFlags = 2)
     {
         using var writer = new ProtocolWriter();
         writer.WriteByte(ResultPacket.OkHeader);
         writer.WriteLengthEncodedInteger(affectedRows);
         writer.WriteLengthEncodedInteger(0); // last insert id
-        writer.WriteFixedInteger(2, 2); // status flags: autocommit
+        writer.WriteFixedInteger(statusFlags, 2);
         writer.WriteFixedInteger(0, 2); // warning count
         return writer.ToArray();
     }
@@ -117,8 +123,9 @@ internal static class StarRocksPacketFactory
         return writer.ToArray();
     }
 
-    /// <summary>EOF payload: 0xFE marker, no warnings, status flags 0x0002 (autocommit).</summary>
-    public static byte[] Eof() => [0xFE, 0x00, 0x00, 0x02, 0x00];
+    /// <summary>EOF payload: 0xFE marker, no warnings, and the given status flags (autocommit by default).</summary>
+    public static byte[] Eof(ushort statusFlags = 2) =>
+        [0xFE, 0x00, 0x00, (byte)statusFlags, (byte)(statusFlags >> 8)];
 
     /// <summary>
     /// Builds a protocol-4.1 column-definition payload for a nullable column named

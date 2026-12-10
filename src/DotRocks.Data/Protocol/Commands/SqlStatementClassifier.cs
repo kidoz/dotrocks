@@ -57,6 +57,9 @@ internal static class SqlStatementClassifier
     // would otherwise leak the variable into the next lease of a pooled connection. Matching ":="
     // anywhere (including inside a string literal) can only over-retire a connection, which is the
     // safe direction.
+    // A statement separator is flagged too: only the leading statement is classified here, so
+    // "SELECT 1; USE other" would otherwise read as clean. The binder rejects such text before it
+    // is dispatched; this keeps any other caller from reusing the session as well.
     public static bool IsSessionMutating(string commandText)
     {
         if (string.IsNullOrEmpty(commandText))
@@ -81,7 +84,8 @@ internal static class SqlStatementClassifier
             || (MatchesKeyword(sql, index, "CREATE") && IsTemporary(sql[(index + 6)..]))
             || (MatchesKeyword(sql, index, "DROP") && IsTemporary(sql[(index + 4)..]))
             || commandText.Contains("/*!", StringComparison.Ordinal)
-            || commandText.Contains(":=", StringComparison.Ordinal);
+            || commandText.Contains(":=", StringComparison.Ordinal)
+            || CommandTextParameterBinder.ContainsStatementSeparator(commandText);
     }
 
     private static bool IsTemporary(ReadOnlySpan<char> sql) =>

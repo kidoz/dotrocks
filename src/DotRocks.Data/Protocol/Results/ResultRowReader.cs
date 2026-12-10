@@ -135,6 +135,7 @@ internal sealed class ResultRowReader
         if (ResultPacket.IsEndOfResultSet(rowPayload))
         {
             _isConsumed = true;
+            ResultPacket.EnsureSingleResultTerminator(rowPayload);
             return null;
         }
 
@@ -152,6 +153,7 @@ internal sealed class ResultRowReader
         if (ResultPacket.IsEndOfResultSet(rowPayload))
         {
             _isConsumed = true;
+            ResultPacket.EnsureSingleResultTerminator(rowPayload);
         }
     }
 }

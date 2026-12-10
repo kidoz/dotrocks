@@ -5,6 +5,7 @@ using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using DotRocks.Data.Pooling;
+using DotRocks.Data.Protocol;
 using DotRocks.Data.Protocol.Results;
 using DotRocks.Data.Protocol.Serialization;
 
@@ -977,6 +978,11 @@ public sealed class DotRocksDataReader
             _rowReader.Drain();
             return true;
         }
+        catch (UnsupportedProtocolException)
+        {
+            // A further result remains on the wire, so this is not a clean packet boundary.
+            return false;
+        }
         catch (DotRocksException)
         {
             // An ERR packet terminates the result set at a clean packet boundary; the caller
@@ -1020,6 +1026,10 @@ public sealed class DotRocksDataReader
         {
             await _rowReader.DrainAsync(linked.Token).ConfigureAwait(false);
             return true;
+        }
+        catch (UnsupportedProtocolException)
+        {
+            return false;
         }
         catch (DotRocksException)
         {
