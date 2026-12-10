@@ -79,11 +79,8 @@ internal static class CommandTextParameterBinder
                 continue;
             }
 
-            if (current == '#')
-            {
-                SkipLineComment(commandText, ref index);
-                continue;
-            }
+            // '#' is deliberately not a comment here: unlike MySQL, StarRocks does not treat it as
+            // one. Its lexer discards the character and parses everything after it as SQL.
 
             if (current == '/' && IsNext(commandText, index, '*'))
             {

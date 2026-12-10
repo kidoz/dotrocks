@@ -177,6 +177,45 @@ public sealed class CommandTextParameterBinderTests
         );
     }
 
+    // StarRocks does not treat '#' as a comment (MySQL does). Its lexer discards the character and
+    // parses what follows as SQL, so the binder must keep scanning there: a placeholder after '#'
+    // is still a placeholder, and a ';' after '#' still separates statements.
+    [Fact]
+    public void Bind_SubstitutesParametersAfterHashSign()
+    {
+        using var command = new DotRocksCommand { CommandText = "SELECT @p # note @p" };
+        Add(command, "p", 7);
+
+        Assert.Equal(
+            "SELECT 7 # note 7",
+            CommandTextParameterBinder.Bind(command.CommandText, command.Parameters)
+        );
+    }
+
+    [Fact]
+    public void Bind_ReportsParametersAfterHashSignAsMissing()
+    {
+        using var command = new DotRocksCommand { CommandText = "SELECT 1 # @missing" };
+        Add(command, "p", 7);
+
+        InvalidOperationException exception = Assert.Throws<InvalidOperationException>(() =>
+            CommandTextParameterBinder.Bind(command.CommandText, command.Parameters)
+        );
+
+        Assert.Contains("@missing", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Bind_RejectsStatementSeparatorAfterHashSign()
+    {
+        // StarRocks runs this as "SELECT 1" followed by "USE other".
+        using var command = new DotRocksCommand { CommandText = "SELECT 1 #; USE other" };
+
+        Assert.Throws<NotSupportedException>(() =>
+            CommandTextParameterBinder.Bind(command.CommandText, command.Parameters)
+        );
+    }
+
     [Theory]
     [InlineData("CREATE TABLE a (id INT)", new[] { "CREATE TABLE a (id INT)" })]
     [InlineData("CREATE TABLE a (id INT);", new[] { "CREATE TABLE a (id INT)" })]
@@ -200,6 +239,21 @@ public sealed class CommandTextParameterBinderTests
     [InlineData(";;", new string[0])]
     public void SplitStatements_SplitsAtTopLevelSeparators(string sql, string[] expected) =>
         Assert.Equal(expected, CommandTextParameterBinder.SplitStatements(sql));
+
+    [Fact]
+    public void Bind_LeavesHashSignInsideStringsAndCommentsAlone()
+    {
+        using var command = new DotRocksCommand
+        {
+            CommandText = "SELECT '#;', '#', '#', '# @p' -- # @p\n, @p",
+        };
+        Add(command, "p", 7);
+
+        Assert.Equal(
+            "SELECT '#;', '#', '#', '# @p' -- # @p\n, 7",
+            CommandTextParameterBinder.Bind(command.CommandText, command.Parameters)
+        );
+    }
 
     [Fact]
     public void Bind_RejectsDuplicateParameterNames()

@@ -97,6 +97,31 @@ against StarRocks 4.0.7. Fixed-width numerics and temporal values use their nati
 binary layout; decimals, dates, and other non-numeric parameters are sent as
 `VAR_STRING` text, which the server casts to the placeholder type.
 
+Multi-statement text and lexing rules, verified 2026-12-09 against 4.1.6 with a
+raw MySQL-protocol client (the FE restarts the packet sequence for the command
+phase, so the first command packet is sequence 0):
+
+- `ConnectProcessor.handleQuery` splits a query on `;` and executes every
+  statement without checking `CLIENT_MULTI_STATEMENTS`. Each non-final result
+  carries `SERVER_MORE_RESULTS_EXISTS` (`0x0008`), and `SELECT 1;;` is two
+  results because the empty statement answers with an OK packet. The reply
+  ends at the first statement that fails: a later statement returns no result.
+- `--` always starts a line comment and `/* */` a block comment. `#` is not a
+  comment, unlike MySQL: the lexer discards it, and also discards a backslash
+  outside string literals, ASCII control characters other than whitespace, and
+  characters outside the Basic Multilingual Plane. Whatever follows such a
+  character is parsed as SQL, so `#USE db` runs `USE db` and `SELECT #1`
+  returns `1`. The discarded character is a token boundary of its own, so
+  `U#SE` is a syntax error rather than `USE`.
+- After a final `;`, whitespace and complete comments are accepted; anything
+  else begins a second statement. Single- and double-quoted literals support
+  backslash escapes and doubled delimiters, and backtick identifiers support
+  doubled backticks only.
+
+DotRocks therefore sends one statement per command, rejects a second statement
+before dispatch, and treats a response that reports further results as a
+transport failure.
+
 HTTP SQL API exists and streams newline-delimited JSON for `SELECT`, `SHOW`,
 `EXPLAIN`, and `KILL`, one SQL query per HTTP request. It can be a future optional
 query path, but it is not a replacement for the ADO.NET MySQL-protocol driver

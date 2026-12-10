@@ -209,6 +209,77 @@ public sealed class ReviewRegressionTests
         );
     }
 
+    [Fact]
+    public async Task HashSign_IsDiscardedByStarRocksNotTreatedAsAComment()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+
+        // Unlike MySQL, StarRocks does not read '#' as a comment: its lexer drops the character and
+        // parses what follows as SQL. The binder mirrors that, so a parameter after '#' is bound.
+        command.CommandText = "SELECT #1";
+        Assert.Equal(
+            1,
+            Convert.ToInt32(
+                await command.ExecuteScalarAsync(token).ConfigureAwait(true),
+                System.Globalization.CultureInfo.InvariantCulture
+            )
+        );
+        command.CommandText = "SELECT # @p";
+        command.Parameters.Add(new DotRocksParameter { ParameterName = "p", Value = 7 });
+        Assert.Equal(
+            7,
+            Convert.ToInt32(
+                await command.ExecuteScalarAsync(token).ConfigureAwait(true),
+                System.Globalization.CultureInfo.InvariantCulture
+            )
+        );
+    }
+
+    [Fact]
+    public async Task HashSignPrefixedSessionStatement_DoesNotCrossPooledLeases()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        string database = StarRocksIntegrationDatabaseFixture.TransactionDatabaseName;
+        var builder = new DotRocksConnectionStringBuilder(
+            IntegrationTestEnvironment.ConnectionString
+        )
+        {
+            Database = database,
+            Pooling = true,
+            MaximumPoolSize = 1,
+        };
+        using var connection = new DotRocksConnection(builder.ConnectionString);
+        try
+        {
+            await connection.OpenAsync(token).ConfigureAwait(true);
+
+            // "#USE x" runs as "USE x" on StarRocks, so the classifier must read the keyword
+            // behind the discarded character and retire the connection instead of pooling it.
+            await ScalarAsync(connection, "#USE information_schema", token).ConfigureAwait(true);
+            Assert.Equal(
+                "information_schema",
+                await ScalarTextAsync(connection, "SELECT DATABASE()", token).ConfigureAwait(true)
+            );
+
+            await connection.CloseAsync().ConfigureAwait(true);
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            Assert.Equal(
+                database,
+                await ScalarTextAsync(connection, "SELECT DATABASE()", token).ConfigureAwait(true)
+            );
+        }
+        finally
+        {
+            await connection.CloseAsync().ConfigureAwait(true);
+            DotRocksConnection.ClearPool(connection);
+        }
+    }
+
     // Prepare() must not change what a parameterless command means: StarRocks reads "@name" as a
     // session variable when no parameter claims the name.
     [Theory]

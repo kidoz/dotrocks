@@ -97,17 +97,14 @@ internal static class SqlStatementClassifier
         while (index < sql.Length)
         {
             char current = sql[index];
-            if (char.IsWhiteSpace(current))
+            if (char.IsWhiteSpace(current) || IsDiscardedByStarRocks(current))
             {
                 index++;
                 continue;
             }
 
-            // Line comments: "-- ..." and "# ..." run to the end of the line.
-            if (
-                current == '#'
-                || (current == '-' && index + 1 < sql.Length && sql[index + 1] == '-')
-            )
+            // Line comment: "-- ..." runs to the end of the line.
+            if (current == '-' && index + 1 < sql.Length && sql[index + 1] == '-')
             {
                 while (index < sql.Length && sql[index] != '\n')
                 {
@@ -135,6 +132,13 @@ internal static class SqlStatementClassifier
 
         return index;
     }
+
+    // The StarRocks lexer silently discards some characters instead of reporting them: '#', which
+    // is not a comment in StarRocks, backslash, ASCII control characters, and anything outside the
+    // Basic Multilingual Plane. "#USE analytics" therefore runs USE. A statement can begin with any
+    // number of them, so they are skipped like whitespace before the leading keyword is read.
+    private static bool IsDiscardedByStarRocks(char value) =>
+        value is '#' or '\\' || char.IsSurrogate(value) || char.IsControl(value);
 
     private static bool MatchesKeyword(ReadOnlySpan<char> sql, int index, string keyword)
     {
