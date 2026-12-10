@@ -26,7 +26,19 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
     )]
     private DotRocksTransaction? _activeTransaction;
     private string _serverVersion = string.Empty;
-    private ConnectionState _state;
+
+    // Serializes the lifecycle transitions so the state and the lease slot always change
+    // together: an open publishes a lease only while it is still the current open, and a close
+    // takes the lease in the same step that closes. Only field reads and assignments happen
+    // under the gate, so it never waits on anything, and CloseCore stays safe to enter from
+    // Cancel, a command timeout, or Dispose.
+    private readonly Lock _lifecycleGate = new();
+
+    // Both change only under _lifecycleGate; _state is volatile because State is read without it.
+    // _openAttempt counts the opens that claimed Connecting, so an open that a close and a later
+    // open superseded recognizes that the connection is no longer its own.
+    private volatile ConnectionState _state;
+    private int _openAttempt;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="DotRocksConnection"/> class.
@@ -157,9 +169,16 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
 
         // Cancel, the command timeout, and the executing thread can all enter CloseCore. Only the
         // caller that takes the lease may return it.
-        DotRocksConnectionPoolLease? lease = Interlocked.Exchange(ref _lease, null);
-        _serverVersion = string.Empty;
-        _state = ConnectionState.Closed;
+        DotRocksConnectionPoolLease? lease;
+        lock (_lifecycleGate)
+        {
+            lease = _lease;
+            _lease = null;
+            _serverVersion = string.Empty;
+            _state = ConnectionState.Closed;
+            _openAttempt++;
+        }
+
         if (lease is null)
         {
             return;
@@ -181,15 +200,21 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
     /// <inheritdoc />
     public override async Task OpenAsync(CancellationToken cancellationToken)
     {
-        if (_state != ConnectionState.Closed)
+        int attempt;
+        lock (_lifecycleGate)
         {
-            throw new InvalidOperationException("The connection is already open.");
+            if (_state != ConnectionState.Closed)
+            {
+                throw new InvalidOperationException("The connection is already open.");
+            }
+
+            _state = ConnectionState.Connecting;
+            attempt = ++_openAttempt;
         }
 
         // Discard belongs to the previous lease. An aborted command must not poison every
         // subsequent open/close cycle on this logical connection.
         Interlocked.Exchange(ref _discardPhysicalConnection, 0);
-        _state = ConnectionState.Connecting;
         using var timeout = new CancellationTokenSource(_options.ConnectionTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
@@ -204,9 +229,35 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
         long startTimestamp = Stopwatch.GetTimestamp();
         try
         {
-            _lease = await OpenLeaseWithRetryAsync(linked.Token).ConfigureAwait(false);
-            _serverVersion = _lease.PhysicalConnection.ServerVersion;
-            _state = ConnectionState.Open;
+            DotRocksConnectionPoolLease lease = await OpenLeaseWithRetryAsync(linked.Token)
+                .ConfigureAwait(false);
+
+            bool published;
+            lock (_lifecycleGate)
+            {
+                // Close ran while the open was in flight if this is no longer the current open,
+                // and a later open may have claimed the connection since. Either way the state
+                // and the lease slot belong to that open, not to this one.
+                published = _openAttempt == attempt;
+                if (published)
+                {
+                    // The slot is free: a close empties it in the step that lets the next open
+                    // claim the connection, and nothing else publishes while this open is current.
+                    _lease = lease;
+                    _serverVersion = lease.PhysicalConnection.ServerVersion;
+                    _state = ConnectionState.Open;
+                }
+            }
+
+            if (!published)
+            {
+                // The lease arrived after Close had nothing to return, so it goes straight back.
+                ReturnUnusedLease(lease);
+                RecordConnectionOpenDuration(startTimestamp, "success");
+                activity?.SetStatus(ActivityStatusCode.Ok);
+                return;
+            }
+
             DotRocksTelemetry.ConnectionsOpened.Add(1);
             RecordConnectionOpenDuration(startTimestamp, "success");
             activity?.SetStatus(ActivityStatusCode.Ok);
@@ -226,7 +277,28 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
                 statusCode
             );
             RecordConnectionOpenDuration(startTimestamp, timedOut ? "timeout" : "error");
-            CloseCore(reusable: false);
+
+            // Release this open's own claim and nothing else. A close or a later open that took
+            // over in the meantime owns the state and the lease slot, and this open must not
+            // return the lease of that one.
+            DotRocksConnectionPoolLease? unused;
+            lock (_lifecycleGate)
+            {
+                unused = null;
+                if (_openAttempt == attempt)
+                {
+                    unused = _lease;
+                    _lease = null;
+                    _serverVersion = string.Empty;
+                    _state = ConnectionState.Closed;
+                }
+            }
+
+            if (unused is not null)
+            {
+                ReturnUnusedLease(unused);
+            }
+
             if (timedOut && ex is OperationCanceledException)
             {
                 // The internal timeout canceled the linked token, not the caller's. Report a
@@ -244,6 +316,18 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
 
             throw;
         }
+    }
+
+    // Returns a lease that no command has used, such as the one of an open that a close
+    // superseded. An aborted open still drops its physical connection.
+    private void ReturnUnusedLease(DotRocksConnectionPoolLease lease)
+    {
+        if (Volatile.Read(ref _discardPhysicalConnection) != 0)
+        {
+            lease.PhysicalConnection.MarkBroken();
+        }
+
+        lease.Return(reusable: true);
     }
 
     private static void RecordConnectionOpenDuration(long startTimestamp, string outcome) =>
@@ -293,7 +377,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
     )
     {
         ValidateTransactionIsolationLevel(isolationLevel);
-        if (_state != ConnectionState.Open || _lease is null)
+        if (State != ConnectionState.Open || _lease is null)
         {
             throw new InvalidOperationException("The connection is not open.");
         }
@@ -433,7 +517,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
     )
     {
         DotRocksConnectionPoolLease? lease = _lease;
-        if (_state != ConnectionState.Open || lease is null)
+        if (State != ConnectionState.Open || lease is null)
         {
             throw new InvalidOperationException("The connection is not open.");
         }
@@ -462,7 +546,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
     private T ExecuteOnPhysical<T>(Func<DotRocksPhysicalConnection, T> operation)
     {
         DotRocksConnectionPoolLease? lease = _lease;
-        if (_state != ConnectionState.Open || lease is null)
+        if (State != ConnectionState.Open || lease is null)
         {
             throw new InvalidOperationException("The connection is not open.");
         }
@@ -557,7 +641,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             return;
         }
 
-        if (_state != ConnectionState.Open || _lease is null)
+        if (State != ConnectionState.Open || _lease is null)
         {
             // The physical connection is already gone; just detach the transaction.
             _activeTransaction = null;
