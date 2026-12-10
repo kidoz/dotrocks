@@ -333,6 +333,87 @@ public sealed class FlightSqlIntegrationTests
         }
     }
 
+    // StarRocks streams Flight results as record batches of server-chosen size. Rows wide enough
+    // to push a batch past a client message limit must still be readable.
+    [Fact]
+    [SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "The database identifier is generated internally and the SQL is fixed."
+    )]
+    public async Task WideResultRows_AreReadRegardlessOfRecordBatchSize()
+    {
+        FlightSqlIntegrationEnvironment.SkipUnlessEnabled();
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        string database =
+            "dotrocks_flight_" + Guid.NewGuid().ToString("N", CultureInfo.InvariantCulture)[..12];
+        await using var mysql = new DotRocksConnection(
+            FlightSqlIntegrationEnvironment.MySqlConnectionString
+        );
+        await mysql.OpenAsync(cancellationToken).ConfigureAwait(true);
+
+        try
+        {
+            await ExecuteMySqlAsync(mysql, $"CREATE DATABASE `{database}`", cancellationToken)
+                .ConfigureAwait(true);
+            await ExecuteMySqlAsync(
+                    mysql,
+                    $"CREATE TABLE `{database}`.`wide_rows` (id INT NOT NULL, payload STRING NULL) "
+                        + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                        + "PROPERTIES('replication_num'='1')",
+                    cancellationToken
+                )
+                .ConfigureAwait(true);
+
+            // 2000 rows of 20 KB: 40 MB in total, so one batch of a few hundred rows already
+            // outweighs gRPC's 4 MiB default receive limit.
+            await ExecuteMySqlAsync(
+                    mysql,
+                    "INSERT INTO `"
+                        + database
+                        + "`.`wide_rows` "
+                        + "SELECT row_number() OVER (ORDER BY a.TABLE_NAME, b.COLUMN_NAME) AS id, "
+                        + "repeat('x', 20000) AS payload "
+                        + "FROM information_schema.columns a CROSS JOIN information_schema.columns b LIMIT 2000",
+                    cancellationToken
+                )
+                .ConfigureAwait(true);
+
+            await using var flight = new DotRocksFlightSqlDbConnection(
+                FlightSqlIntegrationEnvironment.FlightOptions
+            );
+            await flight.OpenAsync(cancellationToken).ConfigureAwait(true);
+            await using var query = flight.CreateCommand();
+            query.CommandText =
+                "SELECT id, payload FROM `" + database + "`.`wide_rows` ORDER BY id";
+            int rows = 0;
+            await using (
+                DbDataReader reader = await query
+                    .ExecuteReaderAsync(cancellationToken)
+                    .ConfigureAwait(true)
+            )
+            {
+                while (await reader.ReadAsync(cancellationToken).ConfigureAwait(true))
+                {
+                    rows++;
+                    Assert.Equal(rows, reader.GetInt32(0));
+                    Assert.Equal(20000, reader.GetString(1).Length);
+                }
+            }
+
+            Assert.Equal(2000, rows);
+        }
+        finally
+        {
+            await ExecuteMySqlAsync(
+                    mysql,
+                    $"DROP DATABASE IF EXISTS `{database}`",
+                    CancellationToken.None
+                )
+                .ConfigureAwait(true);
+        }
+    }
+
     [SuppressMessage(
         "Security",
         "CA2100:Review SQL queries for security vulnerabilities",

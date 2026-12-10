@@ -26,6 +26,11 @@ internal sealed class FlightSqlConnection : IAsyncDisposable
     private const string CloseSessionAction = "CloseSession";
     private static readonly TimeSpan CloseSessionTimeout = TimeSpan.FromSeconds(5);
 
+    // StarRocks sizes a Flight record batch by row count, not by bytes, so a batch of wide rows
+    // easily outweighs gRPC's 4 MiB default and fails with ResourceExhausted. Accept every message
+    // the runtime can buffer, as Arrow's own Flight client does.
+    private static readonly int MaxReceiveMessageSize = Array.MaxLength;
+
     private readonly GrpcChannel _channel;
     private readonly SemaphoreSlim _authenticationGate = new(1, 1);
     private readonly string _basicAuthorization;
@@ -51,6 +56,7 @@ internal sealed class FlightSqlConnection : IAsyncDisposable
                 // Cancelled calls must surface as OperationCanceledException so that ADO.NET
                 // consumers can distinguish cancellation from a transport failure.
                 ThrowOperationCanceledOnCancellation = true,
+                MaxReceiveMessageSize = MaxReceiveMessageSize,
             }
         );
         Client = new FlightClient(_channel);

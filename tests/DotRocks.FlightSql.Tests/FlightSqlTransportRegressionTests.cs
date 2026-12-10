@@ -556,6 +556,87 @@ public sealed partial class FlightSqlTransportTests
         }
     }
 
+    [Fact]
+    public async Task RecordBatchesLargerThanTheGrpcDefaultLimit_AreRead()
+    {
+        using IHost host = CreateHost();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await host.StartAsync(token).ConfigureAwait(true);
+        try
+        {
+            await using var source = new DotRocksFlightSqlDataSource(
+                new DotRocksFlightSqlOptions(GetServerAddress(host), "root", "secret")
+                {
+                    AllowInsecureTransport = true,
+                }
+            );
+            DotRocksFlightSqlResult result = await source
+                .ExecuteQueryAsync("SELECT value FROM wide", token)
+                .ConfigureAwait(true);
+
+            int rows = 0;
+            await foreach (
+                RecordBatch batch in result.ReadRecordBatchesAsync(token).ConfigureAwait(true)
+            )
+            {
+                using (batch)
+                {
+                    var values = Assert.IsType<StringArray>(batch.Column("value"));
+                    for (int row = 0; row < values.Length; row++)
+                    {
+                        Assert.Equal(
+                            AuthorizedFlightServer.WideValueLength,
+                            values.GetString(row)!.Length
+                        );
+                    }
+
+                    rows += values.Length;
+                }
+            }
+
+            Assert.Equal(AuthorizedFlightServer.WideRows, rows);
+        }
+        finally
+        {
+            await host.StopAsync(token).ConfigureAwait(true);
+        }
+    }
+
+    [Fact]
+    public async Task WideRecordBatches_AreMaterializedByTheDataReader()
+    {
+        using IHost host = CreateHost();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await host.StartAsync(token).ConfigureAwait(true);
+        try
+        {
+            await using var source = new DotRocksFlightSqlDataSource(
+                new DotRocksFlightSqlOptions(GetServerAddress(host), "root", "secret")
+                {
+                    AllowInsecureTransport = true,
+                }
+            );
+            await using DotRocksFlightSqlDbConnection connection = source.CreateConnection();
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            await using DotRocksFlightSqlCommand command = connection.CreateCommand();
+            command.CommandText = "SELECT value FROM wide";
+            await using var reader = await command.ExecuteReaderAsync(token).ConfigureAwait(true);
+
+            int rows = 0;
+            while (await reader.ReadAsync(token).ConfigureAwait(true))
+            {
+                Assert.Equal(AuthorizedFlightServer.WideValueLength, reader.GetString(0).Length);
+                rows++;
+            }
+
+            Assert.Equal(AuthorizedFlightServer.WideRows, rows);
+        }
+        finally
+        {
+            await host.StopAsync(token).ConfigureAwait(true);
+        }
+    }
+
     private static DotRocksFlightSqlDbConnection CreateFallbackConnection(
         IHost host,
         DotRocksFlightSqlFallbackMode mode
