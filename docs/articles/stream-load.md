@@ -32,6 +32,11 @@ Only the configured endpoint origin is trusted by default. FE-to-BE redirects re
 No wildcard hosts are accepted. An origin allowlist entry does not permit TLS downgrades
 or bypass the address checks described in the security article.
 
+The endpoint may be a host name or an IP literal, including an IPv6 literal with an optional
+zone id (`http://[fd00:ec2::254]:8030`, `http://[fe80::1%25eth0]:8030`). Because you supplied
+it, its own address is never refused by those address checks; they apply to the hosts that a
+redirect leads to.
+
 ## Loading CSV
 
 ```csharp
@@ -204,6 +209,11 @@ await txn.CommitAsync();
 The transaction is not disposable, and nothing rolls it back implicitly. Call
 `RollbackAsync()` on failure (as above) so the label's loads are discarded immediately
 instead of lingering until the server's idle timeout expires.
+
+StarRocks carries the database and table names of a transaction in HTTP headers, so both
+must be printable ASCII, like every other header value; DotRocks rejects any other name
+before sending anything. A single load puts the names in the request path and accepts names
+outside ASCII.
 
 ### Transaction options
 

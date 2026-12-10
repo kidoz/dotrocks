@@ -8,6 +8,100 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+### Added
+- Support `HasData` seed data in migrations. The `InsertData`, `UpdateData`, and
+  `DeleteData` operations of a migration failed with "DotRocks EF Core SaveChanges supports
+  only parameterized DML". Each seeded row is now its own single-statement command with
+  literal values, run transaction-suppressed because StarRocks refuses a second write to a
+  table inside one transaction.
+- Emit table and column comments (`HasComment`) in `CREATE TABLE`. Both were dropped
+  silently.
+
+### Changed
+- Update NuGet dependencies to their latest versions: EF Core and dependency injection
+  10.0.16 on .NET 10 and 11.0.1 on .NET 11, Dapper 2.1.100, Roslyn 5.12.0 (matching the
+  .NET 11 SDK compiler), Microsoft.NET.Test.Sdk 18.13.0, xUnit 4.0.4, and the Visual Studio
+  xUnit runner 4.0.2.
+- Reject EF Core indexes, sequences, and stored-procedure mappings at model validation.
+  They passed model build and failed only when a migration was generated. An `AlterTable`
+  operation, such as a changed table comment or table annotation, was silently ignored
+  because EF Core 10 and 11 generate no SQL for it; it is now refused.
+- Execute one statement per command. StarRocks runs every `;`-separated statement in a query
+  even though `CLIENT_MULTI_STATEMENTS` is never negotiated, and the driver read back only the
+  first result, which left the other responses on the connection for the next command to
+  misread. Multi-statement command text now fails with a `NotSupportedException` before it is
+  sent; a single terminating `;` is still accepted. EF Core migrations split a
+  `migrationBuilder.Sql(...)` batch into one command per statement.
+- Make `Prepare()` transparent for a command without parameters. It demanded a parameter for
+  every `@name`, so `SET @tenant = 7` or `SELECT @var` ran without `Prepare()` and failed with
+  it. With no parameter added, `@name` is now a StarRocks session variable on both paths. A `?`
+  is rejected for a parameterless command as well: StarRocks evaluates a bare `?` as `NULL`, so
+  a forgotten parameter failed without an error.
+- Refuse a `Stream Load Endpoint` that includes a path. DotRocks builds the API paths itself,
+  so the path was dropped without a word and every load went somewhere else than configured. A
+  query string is still forwarded.
+- Extend the Stream Load destination checks to every IANA special-purpose block that is not
+  globally reachable: the IPv6 discard-only, protocol-assignment, documentation,
+  segment-routing, and site-local blocks, the non-routable IPv4 blocks, and the local-use NAT64
+  prefix.
+- Stop a reader the Flight SQL connection left open when the connection closes. Its stream, and
+  the query the server was still running for it, used to continue until the reader itself was
+  disposed.
+- Publish the pinned StarRocks development container on loopback only. It runs StarRocks as root
+  without a password and was reachable from every interface of the host.
+
+### Fixed
+- Reject command text that smuggles a second statement past the client scan. StarRocks discards
+  `#` instead of treating it as a MySQL-style comment, so `SELECT 1 #; USE other` ran two
+  statements and `#USE db` changed the database of a pooled connection that was then handed to
+  the next lease. Parameter binding and session classification now follow the StarRocks lexer:
+  `#`, a backslash outside string literals, control characters, and characters outside the
+  Basic Multilingual Plane are discarded by the server, not ignored as comments.
+- Fail and retire the connection when a StarRocks response reports further results for the same
+  command (`SERVER_MORE_RESULTS_EXISTS`), instead of leaving them unread on the wire.
+- Translate EF Core string concatenation (`+`, `string.Concat`) to `CONCAT()`. StarRocks
+  evaluates `+` between strings as numeric addition, so projections returned `NULL` and
+  predicates on concatenated strings matched nothing.
+- Report DTR0001 and DTR0012 for every connection-string form the driver accepts. Both
+  analyzers matched one spelling with no whitespace and no quoted values, so
+  `StreamLoadEndpoint=`, `Stream Load URL`, `Http Endpoint`, `Pwd`, `Password = ...`, and
+  quoted values were missed. DTR0012 also reported an empty quoted password (`Password=""`),
+  DTR0001 reported `stream load endpoint=http://` inside the value of another keyword, and
+  neither analyzer followed keywords assigned to a `DotRocksConnectionStringBuilder`
+  (`builder.Password = "..."`, `builder["Pwd"] = "..."`, `builder.Add("Password", "...")`).
+- Change only the Stream Load endpoint scheme in the DTR0001 code fix. It rewrote the first
+  `http://` in the literal, which could belong to the password. The fix is now anchored to the
+  endpoint value and is also offered for the literal behind a local or constant.
+- Read Arrow Flight SQL record batches larger than gRPC's default 4 MiB message limit. StarRocks
+  sizes batches by row count, so a result with wide rows failed with `ResourceExhausted`. The
+  client now accepts messages up to the largest buffer the runtime can allocate (2 GiB).
+- Recognize an IPv6-literal Stream Load endpoint as the configured endpoint. The connect callback
+  reports the address with brackets (`[fd00:ec2::254]`) while the parsed endpoint omits them, so
+  the endpoint the application pointed at went through the checks meant for redirect targets and
+  a unique-local or link-local literal was refused as an internal address. A zone id in the
+  endpoint is now decoded; `IPAddress` otherwise read `%251` as zone 251.
+- Stop `DotRocksTransaction.Dispose` from throwing while a reader with unread rows is open. The
+  rollback cannot be sent then, so the connection is retired, which ends the transaction on the
+  server, and the reader is closed with it.
+- Retire the connection when StarRocks answers a transaction control statement with a result
+  set. The transaction state of the session is unknown then, and the connection stayed usable.
+- Return the lease and stay closed when `Close` runs while `OpenAsync` is still connecting. The
+  connection reported `Open` afterwards and held the lease for good. Two concurrent opens also
+  took two leases; the transition from `Closed` to `Connecting` is now atomic. An open that a
+  close superseded and that then fails, for example on a timeout, no longer closes the
+  connection or gives back the lease of the open that replaced it.
+- Strip Unicode line separators and format characters from the server text kept for diagnostics
+  (`ServerMessage` and `Exception.Data["DotRocks.ServerMessage"]`). Control characters were
+  already removed; U+2028, U+2029, bidi controls, and zero-width characters were not, and could
+  forge lines or disguise text in diagnostic output.
+- Keep the raw StarRocks version string out of the message that rejects a multi-table Stream
+  Load transaction on an older server. It is server-supplied text that reached logs; the message
+  now names the parsed version, and the raw text stays in
+  `Exception.Data["DotRocks.ServerMessage"]`.
+- Disable Nagle's algorithm on the query connection. Each packet is written as its header and
+  then its payload, so the second write waited for the first to be acknowledged; a `SELECT 1`
+  round trip measured 10% to 25% slower against a local StarRocks.
+
 ## [1.7.0] - 2026-11-16
 
 ### Added

@@ -132,8 +132,9 @@ Passwords and connection strings are kept out of every observable surface by des
 
 SQL server errors have a generic `DotRocksException.Message`. Error codes and SQLSTATE remain
 available as structured fields. `ServerMessage` is explicit diagnostic access to untrusted server
-text: it may contain SQL and parameter values even after control characters are removed. Do not
-log it or destructure it into ordinary exception logs. Stream Load similarly exposes response
+text: it may contain SQL and parameter values even after control characters, line separators,
+and format characters are removed. Do not log it or destructure it into ordinary exception
+logs. Stream Load similarly exposes response
 details only through its diagnostic properties. Endpoint queries and fragments are omitted from
 redacted connection strings because they can carry tokens.
 
@@ -174,6 +175,19 @@ Pooled SQL connections are retired after detected session mutations, including i
 SQL prepared-statement controls, and temporary-table DDL. Shared Flight data sources reject
 these mutations before dispatch; use a dedicated Flight connection for session changes.
 
+Each command runs exactly one statement. StarRocks executes every `;`-separated statement of a
+query even though DotRocks never negotiates `CLIENT_MULTI_STATEMENTS`, and the driver reads back
+a single result. Command text that carries a second statement therefore fails with a
+`NotSupportedException` before anything is sent; a single terminating `;` followed only by
+whitespace or comments is accepted. If a response still reports further results, the command
+fails and the connection is retired rather than returned to the pool with unread responses.
+
+The same scan, and the session-isolation check, follow the StarRocks lexer rather than MySQL's:
+`--` and `/* */` are comments, but `#` is not. StarRocks discards `#`, a backslash outside
+string literals, ASCII control characters, and characters outside the Basic Multilingual Plane,
+then parses what follows as SQL, so `#USE db` changes the current database and
+`SELECT 1 #; USE other` is two statements.
+
 The client parameter lexer follows the tested default StarRocks string-literal syntax: single
 and double quotes support backslash escapes and doubled delimiters; backtick identifiers use
 doubled backticks. Alternative SQL modes that change quoting semantics are not modeled.
@@ -184,9 +198,19 @@ Protocol metadata packets (handshake, authentication, and column definitions) ar
 Wire decimal values are limited to 128 bytes before arbitrary-precision parsing; the public
 `DotRocksDecimal` parser remains available for application-managed values.
 
-Stream Load destination checks also reject shared-address space, multicast, reserved IPv4
-ranges, and special destinations embedded in well-known NAT64 or 6to4 addresses. Public versus
-private endpoint policy still applies after decoding those embedded addresses. These checks use
-the [IANA IPv4 special-purpose registry](https://www.iana.org/assignments/iana-ipv4-special-registry/)
-and the address formats in [RFC 6052](https://www.rfc-editor.org/rfc/rfc6052)
-and [RFC 3056](https://www.rfc-editor.org/rfc/rfc3056).
+Arrow Flight SQL has no smaller client-side limit. StarRocks sizes record batches by row count,
+so DotRocks accepts Flight messages up to the largest buffer the .NET runtime can allocate
+(2 GiB), like Arrow's own Flight client. Results stream one batch at a time, but a malicious or
+broken endpoint can make a single batch cost that much memory, which is one more reason to
+connect only to trusted Flight endpoints.
+
+Stream Load destination checks reject every IPv4 and IPv6 special-purpose block that is not
+globally reachable: shared-address space, link-local, discard-only, documentation, benchmarking,
+the IETF protocol assignments, and the deprecated site-local block, among others. The RFC 1918
+private ranges stay allowed because real backend nodes commonly use them; the IPv6 unique-local
+range does not, because cloud metadata endpoints live there. An address embedded in a NAT64
+(well-known or local-use) or 6to4 address is classified by that embedded address. These checks
+follow the [IANA IPv4 special-purpose registry](https://www.iana.org/assignments/iana-ipv4-special-registry/),
+the [IANA IPv6 special-purpose registry](https://www.iana.org/assignments/iana-ipv6-special-registry/),
+and the address formats in [RFC 6052](https://www.rfc-editor.org/rfc/rfc6052),
+[RFC 8215](https://www.rfc-editor.org/rfc/rfc8215), and [RFC 3056](https://www.rfc-editor.org/rfc/rfc3056).

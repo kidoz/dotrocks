@@ -44,7 +44,7 @@ driver, and it is not a general-purpose MySQL driver.
   needs the FE HTTP endpoint (default 8030)
 
 Runtime packages contain both `net10.0` and `net11.0` assets. The EF Core provider and design-time
-package use EF Core 10.0.15 on .NET 10 and EF Core 11.0.0 on .NET 11. Keep your application's
+package use EF Core 10.0.16 on .NET 10 and EF Core 11.0.1 on .NET 11. Keep your application's
 `Microsoft.EntityFrameworkCore.*` packages and `dotnet-ef` tool on the matching major version.
 Roslyn analyzer/code-fix assemblies remain `netstandard2.0` for compiler and IDE compatibility.
 
@@ -94,6 +94,16 @@ object? value = await command.ExecuteScalarAsync();
   re-executing the same SQL avoids re-preparing. StarRocks 4.0.7 allows only `SELECT` in the
   prepared protocol — a prepared `INSERT` / `UPDATE` / `DELETE` is rejected by the server, so use
   `Auto` (text protocol) for parameterized writes.
+
+In `Auto` and `TextProtocol`, an `@name` is a parameter placeholder only when a parameter of that
+name was added. With no parameters on the command it is a StarRocks session variable and the text
+is sent as written, whether or not `Prepare()` was called. A `?` is always rejected in these
+modes: the text protocol cannot bind it, and StarRocks would evaluate it as `NULL`.
+
+A command executes exactly one statement. StarRocks runs every `;`-separated statement in a query
+while the driver reads back a single result, so text that carries a second statement is rejected
+with a `NotSupportedException` before anything is sent. A single terminating `;` is accepted.
+Comments are `--` and `/* */` only: unlike MySQL, StarRocks does not treat `#` as a comment.
 
 ```csharp
 await using var command = connection.CreateCommand();
@@ -243,6 +253,8 @@ expands this list with emitted SQL and NULL-semantics notes):
   design-time package is `DotRocks.EntityFrameworkCore.Design`. Down migrations are
   limited to the same conservative DDL boundary; table rollback through `DropTable` is
   supported, while `DROP DATABASE` and schema mutations remain explicit failures.
+  `HasData` seed rows are written as one single-statement `INSERT` per row with literal
+  values, and table and column comments (`HasComment`) are emitted with `CREATE TABLE`.
 
 Unsupported EF Core behavior is explicit:
 
@@ -253,7 +265,13 @@ Unsupported EF Core behavior is explicit:
   creation/drop, including `DROP DATABASE`, `TRUNCATE TABLE`, add/drop/alter/rename column,
   rename table, indexes, add/drop primary key, foreign keys, unique and check constraints,
   defaults, and computed columns. A `CREATE TABLE` that carries a unique, check, or
-  foreign-key constraint is refused rather than emitted without it.
+  foreign-key constraint is refused rather than emitted without it. An `AlterTable`
+  operation, such as a changed table comment, is refused instead of ignored.
+- `HasIndex`, `HasSequence`, and stored-procedure mappings
+  (`InsertUsingStoredProcedure`, `UpdateUsingStoredProcedure`, `DeleteUsingStoredProcedure`):
+  rejected at model validation. StarRocks has no equivalent of an EF index and no
+  sequences, and `SaveChanges` does not run stored procedures, so the model is refused
+  before a migration could be generated.
 - idempotent migration scripts.
 - owned entity types (`OwnsOne`/`OwnsMany`) — rejected for every mapped entity, keyed or
   keyless.
@@ -385,7 +403,7 @@ Current diagnostics:
 
 | ID | Severity | Detects | Fix |
 | --- | --- | --- | --- |
-| `DTR0001` | Warning | HTTP Stream Load endpoint used with credentials in a visible DotRocks connection string or `DotRocksConnectionStringBuilder` initializer. | Use an HTTPS Stream Load endpoint when credentials are present. A code fix updates simple source-visible literals from `http://` to `https://`. |
+| `DTR0001` | Warning | HTTP Stream Load endpoint used with credentials in a visible DotRocks connection string or on a `DotRocksConnectionStringBuilder` (initializer, property, indexer, or `Add`). Every accepted keyword spelling is matched, with or without whitespace around `=` and with quoted values. | Use an HTTPS Stream Load endpoint when credentials are present. A code fix changes the scheme of the endpoint value in source-visible literals, including the literal behind a local or constant. |
 | `DTR0002` | Warning | EF Core key properties without a visible `ValueGeneratedNever()` configuration. | Configure each writable key property with `ValueGeneratedNever()`. A code fix adds the property configuration for simple `HasKey(entity => entity.Id)` chains. |
 | `DTR0003` | Warning | EF Core `binary` / `varbinary` column type mappings. | Avoid EF binary mappings until DotRocks verifies EF read/write binary support. No automatic fix is provided. |
 | `DTR0004` | Warning | Source-visible double completion of `DotRocksTransaction` or `DotRocksStreamLoadTransaction`. | Commit or roll back a transaction object once and do not reuse it after completion. No automatic fix is provided because transaction flow needs human intent. |
@@ -394,7 +412,7 @@ Current diagnostics:
 | `DTR0009` | Warning | Interpolated or concatenated SQL assigned to `DotRocksCommand.CommandText` or `DotRocksFlightSqlCommand.CommandText`, or passed to either constructor. | Use parameter placeholders (for example `@id`) with `DotRocksParameter` values. Escalate to a build error with `dotnet_diagnostic.DTR0009.severity = error`. No automatic fix is provided because parameterization needs human intent. |
 | `DTR0010` | Warning | An async DotRocks call that accepts a `CancellationToken` but does not pass the one available in the enclosing method. | Pass the available `CancellationToken` to the async call. No automatic fix is provided. |
 | `DTR0011` | Warning | Blocking on an async DotRocks call with `.Result`, `.Wait()`, or `.GetAwaiter().GetResult()`. | `await` the operation instead of blocking on it. No automatic fix is provided. |
-| `DTR0012` | Warning | A hard-coded password embedded in a DotRocks connection string literal or local string. | Load credentials from configuration, environment, or a secret store instead of a string literal. No automatic fix is provided. |
+| `DTR0012` | Warning | A hard-coded password embedded in a DotRocks connection string literal or local string, or assigned to a `DotRocksConnectionStringBuilder` (property, indexer, or `Add`). | Load credentials from configuration, environment, or a secret store instead of a string literal. No automatic fix is provided. |
 
 `DTR0006` (`ExecuteUpdate` / `ExecuteDelete`) and `DTR0008` (composite primary keys) are
 retired: the features they flagged are supported, no analyzer reports them, and the ids are
@@ -483,13 +501,13 @@ HTTP Stream Load endpoints send Basic authentication without transport encryptio
 rejected by default. For trusted local test environments such as the pinned Docker
 container, set `Allow Insecure Stream Load=true` explicitly.
 
-The payload is streamed to StarRocks without buffering the whole input. One limitation:
-StarRocks redirects the load from the FE to a BE/CN, and replaying the request after a redirect
-requires rewinding the body. DotRocks rewinds **seekable** streams automatically, but a
-**non-seekable** payload (a pipe, network, or compression stream) cannot be replayed and fails
-explicitly after a redirect rather than being silently buffered. For non-seekable sources, use a
-seekable stream (for example buffer to a `MemoryStream` or file) or send directly to a BE/CN
-endpoint that does not redirect.
+The payload is streamed to StarRocks without buffering the whole input. StarRocks redirects
+the load from the FE to a BE/CN, and DotRocks rewinds **seekable** streams automatically to
+follow it. The body is not read until the server accepts the request, so a **non-seekable**
+payload (a pipe, network, or compression stream) follows such an early redirect as well. When
+a redirect arrives after bytes of a non-seekable body have already been read, the load fails
+explicitly instead of being silently buffered or sent incomplete; use a seekable stream (buffer
+to a `MemoryStream` or file) or send directly to a BE/CN endpoint that does not redirect.
 
 ## Observability
 

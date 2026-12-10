@@ -59,6 +59,13 @@ server supplied them; a location DotRocks cannot use (an untrusted address, an u
 such as a Unix socket, a path, or a missing host) is skipped rather than failing the read, and the
 read fails only when no trusted location remains. Dispose each record batch after consuming it.
 
+StarRocks sizes each record batch by row count, not by bytes, so a batch of wide rows can be
+tens of megabytes. DotRocks accepts Flight messages up to the largest buffer the .NET runtime
+can allocate (2 GiB) instead of gRPC's 4 MiB default, as Arrow's own Flight client does; a lower
+limit would fail such a result with `ResourceExhausted`. Batches arrive one at a time, so memory
+follows the width of one batch rather than the size of the result. Select fewer or narrower
+columns to reduce it.
+
 ## Sessions and disposal
 
 Shared `DotRocksFlightSqlDataSource` instances reject session-mutating SQL before sending an RPC.
@@ -130,6 +137,11 @@ unreachable.
 `ExecuteReaderAsync` fetches the first record batch before returning, so `HasRows` reflects the
 real result even though StarRocks does not declare a record count.
 
+Closing the connection also stops a reader it left open: the reader's Flight stream, and with it the
+query the server is still running, is cancelled, and a read that was waiting for rows fails with
+`OperationCanceledException`. Dispose readers all the same; until the connection closes, an
+undisposed reader keeps its stream open.
+
 `CommandTimeout`, the token passed to `ExecuteReaderAsync`, and `Cancel()` remain active through
 result streaming until the reader is exhausted or disposed. A token passed to any later
 `ReadAsync` call can cancel the remaining stream. Cancellation surfaces as
@@ -191,6 +203,8 @@ await using var connection = new DotRocksFlightSqlDbConnection(
   transport failure. Multi-statement text, `INTO`, variable assignments, executable comments,
   and ambiguous forms such as CTEs are excluded. The conservative check may also exclude a read
   whose literals or comments contain these forms; such queries still execute over Flight.
+  Multi-statement command text is itself rejected before dispatch on this transport, exactly as
+  on the MySQL-protocol one; execute one statement per command.
   SQL errors, timeouts, cancellation, and result fetching (`DoGet`) failures are not replayed.
 - `WriteCommands` routes non-read commands to `DotRocks.Data` before contacting Flight,
   including writes submitted through `ExecuteReaderAsync` or `ExecuteScalarAsync`. Ambiguous
@@ -236,8 +250,9 @@ as authentication expiry, because it can describe other missing server resources
 
 RPC errors retain their status code. For deliberate troubleshooting, inspect
 `exception.Data["DotRocks.ServerMessage"]`: it contains up to 4096 characters of server detail
-with control characters removed. It can contain sensitive data; it is excluded from the normal
-exception message and `ToString()`, as are remote trailers and inner exceptions.
+with control characters, line separators, and format characters removed. It can contain
+sensitive data; it is excluded from the normal exception message and `ToString()`, as are remote
+trailers and inner exceptions.
 
 Flight timeouts bound query discovery and result streaming separately; the streaming budget
 covers the entire enumeration, including consumer delays. This differs from the SQL protocol's

@@ -270,6 +270,29 @@ Migrations are conservative: create database (`IF NOT EXISTS`), create/drop tabl
 EF history table. Column add/drop/alter/rename, rename table, indexes, FK, defaults,
 computed columns, `DROP DATABASE`, and idempotent scripts are **not** generated.
 
+Two more things travel with a created table:
+
+- `HasData` seed rows. The migration's `InsertData`, `UpdateData`, and `DeleteData`
+  operations carry literal values rather than parameters, and each row is its own
+  single-statement command. StarRocks refuses a second write to a table inside one
+  transaction, so the commands run transaction-suppressed like every other migration
+  command.
+- Table and column comments (`HasComment`). They are emitted as `COMMENT` in
+  `CREATE TABLE`: a column comment after the nullability, the table comment after the key
+  clause, which is where StarRocks accepts it. A comment changed after the table exists is
+  an `AlterTable` operation and is refused.
+
+```csharp
+modelBuilder.Entity<Region>(entity =>
+{
+    entity.ToTable("regions", table => table.HasComment("Sales regions"));
+    entity.Property(region => region.Name).HasComment("Display name");
+    entity.HasData(
+        new Region { Id = 1, Name = "EMEA" },
+        new Region { Id = 2, Name = "APAC" });
+});
+```
+
 ## Validation error catalog (fix by symptom)
 
 Every message below is thrown by `DotRocksModelValidator` at model-build time. The fix is in
@@ -281,6 +304,9 @@ Every message below is thrown by `DotRocksModelValidator` at model-build time. T
 | `must contain scalar properties only; navigations are not supported` | A reference/collection navigation on a keyed entity | Remove the navigation; model relationships by querying with explicit keys |
 | `must contain scalar properties only; complex properties are not supported` | `ComplexProperty(...)` | Flatten into scalar columns |
 | `does not support alternate keys` / `foreign keys` / `check constraints` | `HasAlternateKey`, a relationship without navigations (`HasOne<T>().WithMany()`), or `HasCheckConstraint` | Remove it; StarRocks cannot enforce it, so enforce the rule in application code |
+| `does not support index ...` | `HasIndex`, or an index EF creates for a foreign key | Remove it; StarRocks has no equivalent of an EF index. A bloom filter is a table property (`HasStarRocksProperty`), not an EF index |
+| `does not support sequence ...` | `HasSequence` | Remove it; generate the values in the application |
+| `does not support stored procedure ...` | `InsertUsingStoredProcedure`, `UpdateUsingStoredProcedure`, or `DeleteUsingStoredProcedure` | Remove the mapping; `SaveChanges` writes with `INSERT` / `UPDATE` / `DELETE` |
 | `does not support concurrency token property` | `IsConcurrencyToken()` / `IsRowVersion()` | Remove it; DotRocks does not emulate OLTP concurrency |
 | `requires explicit non-generated values; configure ... ValueGeneratedNever()` | A property left as DB-generated (default for keys) | Call `.ValueGeneratedNever()` on the property |
 | `does not support generated/default SQL` | `HasDefaultValueSql()` / `HasComputedColumnSql()` | Remove it; set values in code |
@@ -320,7 +346,8 @@ When mapping or debugging an entity for DotRocks, verify in order:
    most `NotSupportedException` model-build failures.
 2. If written: `HasKey` (single-column or composite) matching the StarRocks `PRIMARY KEY`
    columns, `ValueGeneratedNever()` on **every** property, no
-   navigations/complex/owned/concurrency/generated/binary members.
+   navigations/complex/owned/concurrency/generated/binary members, and no index, sequence,
+   or stored-procedure mapping.
 3. Existing writable tables may omit `HasStarRocksPrimaryKey(...)`; use it to generate
    `PRIMARY KEY` migration DDL. Explicit table keys must match the EF key. Read-only
    tables may use `HasStarRocksDuplicateKey/UniqueKey(...)` with `HasNoKey()`.
