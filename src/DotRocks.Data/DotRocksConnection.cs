@@ -648,6 +648,15 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             return;
         }
 
+        if (_activeReader is { HasPendingResult: true })
+        {
+            // A rollback cannot be sent while a result is still streaming. Dispose must not throw,
+            // and the session must not outlive its open transaction, so the connection is retired:
+            // closing the session ends the transaction on the server.
+            AbortTransaction(transaction);
+            return;
+        }
+
         try
         {
             await ExecuteTransactionCommandAsync(

@@ -366,6 +366,163 @@ public sealed class ManagedTransactionPoolingTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [SuppressMessage(
+        "Usage",
+        "CA1849:Call async methods when in an async method",
+        Justification = "The theory deliberately verifies synchronous and asynchronous disposal."
+    )]
+    public async Task DisposingATransactionWithUnreadRows_RetiresTheConnection(bool asynchronous)
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = FakeStarRocksServer.Start(async stream =>
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            Assert.Equal(
+                "START TRANSACTION",
+                await FakeStarRocksServer.ReadCommandAndReplyOkAsync(stream).ConfigureAwait(true)
+            );
+            _ = await FakeStarRocksServer
+                .ReadCommandAndReplyResultSetAsync(stream, "1", "2", "3")
+                .ConfigureAwait(true);
+            // No ROLLBACK WORK follows: the client closes the socket with rows still unread.
+            try
+            {
+                Assert.Equal(0, await stream.ReadAsync(new byte[1], ct).ConfigureAwait(true));
+            }
+            catch (IOException)
+            {
+                // Closing a socket over unread data resets the connection on some platforms.
+            }
+
+            closed.TrySetResult();
+        });
+        string connectionString = server.ConnectionString + ";Pooling=true;Maximum Pool Size=1";
+        DotRocksConnectionOptions options = DotRocksConnectionOptions.Parse(connectionString);
+        DotRocksConnectionPool pool = DotRocksConnectionPool.GetPool(options);
+        try
+        {
+            using var connection = new DotRocksConnection(connectionString);
+            await connection.OpenAsync(ct).ConfigureAwait(true);
+            DbTransaction transaction = await connection
+                .BeginTransactionAsync(ct)
+                .ConfigureAwait(true);
+            using DbCommand command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT value FROM t";
+            DbDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(true);
+            await using (reader.ConfigureAwait(true))
+            {
+                Assert.True(await reader.ReadAsync(ct).ConfigureAwait(true));
+
+                // Dispose must not throw while the reader still owns the wire.
+                if (asynchronous)
+                {
+                    await transaction.DisposeAsync().ConfigureAwait(true);
+                }
+                else
+                {
+                    transaction.Dispose();
+                }
+
+                Assert.Equal(ConnectionState.Closed, connection.State);
+                Assert.True(reader.IsClosed);
+            }
+
+            Assert.Null(transaction.Connection);
+            Assert.Equal(0, pool.ActiveLeaseCount);
+            Assert.Equal(0, pool.IdleCount);
+            await closed.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(true);
+        }
+        finally
+        {
+            DotRocksConnectionPool.Clear(options);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [SuppressMessage(
+        "Usage",
+        "CA1849:Call async methods when in an async method",
+        Justification = "The theory deliberately verifies synchronous and asynchronous disposal."
+    )]
+    public async Task DisposingATransactionAfterTheLastRow_RollsBackInsteadOfRetiring(
+        bool asynchronous
+    )
+    {
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = FakeStarRocksServer.Start(async stream =>
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            Assert.Equal(
+                "START TRANSACTION",
+                await FakeStarRocksServer.ReadCommandAndReplyOkAsync(stream).ConfigureAwait(true)
+            );
+            _ = await FakeStarRocksServer
+                .ReadCommandAndReplyResultSetAsync(stream, "1", "2")
+                .ConfigureAwait(true);
+            Assert.Equal(
+                "ROLLBACK WORK",
+                await FakeStarRocksServer.ReadCommandAndReplyOkAsync(stream).ConfigureAwait(true)
+            );
+            _ = await FakeStarRocksServer
+                .ReadCommandAndReplyResultSetAsync(stream, "101")
+                .ConfigureAwait(true);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], ct).ConfigureAwait(true));
+            closed.TrySetResult();
+        });
+        string connectionString = server.ConnectionString + ";Pooling=true;Maximum Pool Size=1";
+        DotRocksConnectionOptions options = DotRocksConnectionOptions.Parse(connectionString);
+        DotRocksConnectionPool pool = DotRocksConnectionPool.GetPool(options);
+        try
+        {
+            using var connection = new DotRocksConnection(connectionString);
+            await connection.OpenAsync(ct).ConfigureAwait(true);
+            DbTransaction transaction = await connection
+                .BeginTransactionAsync(ct)
+                .ConfigureAwait(true);
+            using DbCommand command = connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "SELECT value FROM t";
+            DbDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(true);
+            await using (reader.ConfigureAwait(true))
+            {
+                Assert.True(await reader.ReadAsync(ct).ConfigureAwait(true));
+                Assert.True(await reader.ReadAsync(ct).ConfigureAwait(true));
+                Assert.False(await reader.ReadAsync(ct).ConfigureAwait(true));
+
+                // The reader is open but has read its last row; nothing of the result is left
+                // on the wire, so retiring the connection would be needless.
+                if (asynchronous)
+                {
+                    await transaction.DisposeAsync().ConfigureAwait(true);
+                }
+                else
+                {
+                    transaction.Dispose();
+                }
+
+                Assert.Equal(ConnectionState.Open, connection.State);
+                Assert.False(reader.IsClosed);
+            }
+
+            Assert.Null(transaction.Connection);
+            Assert.Equal(1, pool.ActiveLeaseCount);
+            Assert.Equal("101", await ReadScalarAsync(connection, ct).ConfigureAwait(true));
+            Assert.Equal(1, server.ConnectionCount);
+        }
+        finally
+        {
+            DotRocksConnectionPool.Clear(options);
+        }
+    }
+
     [Fact]
     public async Task TransactionControlAnsweredWithAResultSet_RetiresTheConnection()
     {
@@ -410,6 +567,16 @@ public sealed class ManagedTransactionPoolingTests
         {
             DotRocksConnectionPool.Clear(options);
         }
+    }
+
+    private static async Task<string?> ReadScalarAsync(
+        DotRocksConnection connection,
+        CancellationToken cancellationToken
+    )
+    {
+        using DbCommand command = connection.CreateCommand();
+        command.CommandText = "SELECT value FROM next";
+        return (string?)await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(true);
     }
 
     private static async Task<string?> ReadConnectionIdAsync(

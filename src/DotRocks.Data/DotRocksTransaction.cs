@@ -9,6 +9,12 @@ namespace DotRocks.Data;
 /// <summary>
 /// Represents a StarRocks transaction associated with a <see cref="DotRocksConnection"/>.
 /// </summary>
+/// <remarks>
+/// Disposing a transaction that was neither committed nor rolled back rolls it back. A reader
+/// that is still open but has read its last row leaves room for that rollback. When unread rows
+/// remain, the rollback cannot be sent, so disposing the transaction closes the connection and
+/// the reader with it; closing the session ends the transaction on the server.
+/// </remarks>
 public sealed class DotRocksTransaction : DbTransaction
 {
     private readonly DotRocksConnection _connection;

@@ -131,6 +131,13 @@ public sealed class DotRocksDataReader
     /// <inheritdoc />
     public override bool IsClosed => _isClosed;
 
+    /// <summary>
+    /// True while rows of the result may still be unread on the wire, which is until the reader
+    /// closes. No other command can be sent on the connection in the meantime.
+    /// </summary>
+    internal bool HasPendingResult =>
+        !_isConsumed && !_connectionCompletionReported && _streamingResult?.HasResultSet == true;
+
     /// <inheritdoc />
     public override int RecordsAffected =>
         RecordsAffectedCore > int.MaxValue ? int.MaxValue : (int)RecordsAffectedCore;
