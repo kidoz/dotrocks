@@ -820,7 +820,7 @@ public sealed class DotRocksStreamLoadClient : IDisposable
     )
     {
         DnsEndPoint dnsEndPoint = context.DnsEndPoint;
-        IPAddress[] addresses = IPAddress.TryParse(dnsEndPoint.Host, out IPAddress? literal)
+        IPAddress[] addresses = TryParseLiteralAddress(dnsEndPoint.Host, out IPAddress? literal)
             ? [literal]
             : await Dns.GetHostAddressesAsync(dnsEndPoint.Host, cancellationToken)
                 .ConfigureAwait(false);
@@ -861,12 +861,33 @@ public sealed class DotRocksStreamLoadClient : IDisposable
 
     // True when the connect target is the operator-configured endpoint host (which is trusted and
     // exempt from SSRF vetting). Internal so the exemption is unit-testable without a real socket.
-    internal bool IsConfiguredEndpointHost(string host) =>
-        string.Equals(
-            host,
-            _options.StreamLoadEndpoint.DnsSafeHost,
-            StringComparison.OrdinalIgnoreCase
+    internal bool IsConfiguredEndpointHost(string host)
+    {
+        string configured = _options.StreamLoadEndpoint.DnsSafeHost;
+
+        return
+            TryParseLiteralAddress(host, out IPAddress? address)
+            && TryParseLiteralAddress(configured, out IPAddress? configuredAddress)
+            ? address.Equals(configuredAddress)
+            : string.Equals(host, configured, StringComparison.OrdinalIgnoreCase);
+    }
+
+    // SocketsHttpHandler reports an IP literal as the URI spelled it: an IPv6 literal keeps its
+    // brackets and a zone id stays percent-encoded ("[fe80::1%25eth0]"). IPAddress reads that
+    // encoded zone as digits ("fe80::1%251" becomes zone 251, not zone 1) or drops a named one
+    // entirely, so the text is normalized before it is parsed.
+    internal static bool TryParseLiteralAddress(
+        string host,
+        [NotNullWhen(true)] out IPAddress? address
+    )
+    {
+        string text = host.Length > 2 && host[0] == '[' && host[^1] == ']' ? host[1..^1] : host;
+
+        return IPAddress.TryParse(
+            text.Contains('%', StringComparison.Ordinal) ? Uri.UnescapeDataString(text) : text,
+            out address
         );
+    }
 
     // Vets a concrete address that a socket is about to connect to. Internal so the connect-time
     // policy can be unit-tested directly with synthetic addresses (the ConnectCallback path itself
@@ -909,7 +930,7 @@ public sealed class DotRocksStreamLoadClient : IDisposable
             return HostClass.Loopback;
         }
 
-        return IPAddress.TryParse(host, out IPAddress? address)
+        return TryParseLiteralAddress(host, out IPAddress? address)
             ? ClassifyAddress(address)
             : HostClass.Public;
     }

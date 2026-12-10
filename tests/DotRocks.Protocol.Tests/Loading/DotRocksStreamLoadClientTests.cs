@@ -3,6 +3,7 @@ using System.Diagnostics.Metrics;
 using System.IO.Compression;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Text;
 using DotRocks.Data;
 using DotRocks.Data.Diagnostics;
@@ -988,6 +989,115 @@ public sealed class DotRocksStreamLoadClientTests
         Assert.True(client.IsConfiguredEndpointHost("starrocks.local"));
         Assert.True(client.IsConfiguredEndpointHost("STARROCKS.LOCAL"));
         Assert.False(client.IsConfiguredEndpointHost("be.starrocks.local"));
+    }
+
+    [Fact]
+    public void ConnectVetting_ConfiguredIpv6LiteralEndpoint_IsExempt()
+    {
+        // SocketsHttpHandler reports the connect host with brackets ("[fd00:ec2::254]") while
+        // Uri.DnsSafeHost omits them, so a literal endpoint was never recognized as configured and
+        // its own address went through the SSRF gate, which refuses unique-local literals.
+        using DotRocksStreamLoadClient client = CreateVettingClient("http://[fd00:ec2::254]:8030");
+
+        Assert.True(client.IsConfiguredEndpointHost("[fd00:ec2::254]"));
+        Assert.True(client.IsConfiguredEndpointHost("fd00:ec2::254"));
+        Assert.True(client.IsConfiguredEndpointHost("[FD00:EC2::254]"));
+        Assert.False(client.IsConfiguredEndpointHost("[fd00:ec2::1]"));
+        Assert.False(client.IsConfiguredEndpointHost("fe80::1"));
+    }
+
+    [Fact]
+    public void ConnectVetting_ConfiguredScopedIpv6LiteralEndpoint_IsExempt()
+    {
+        // A zone id reaches both strings percent-encoded, and "fe80::1%251" denotes zone 1.
+        using DotRocksStreamLoadClient client = CreateVettingClient("http://[fe80::1%251]:8030");
+
+        Assert.True(client.IsConfiguredEndpointHost("[fe80::1%251]"));
+        Assert.True(client.IsConfiguredEndpointHost("[fe80::1%1]"));
+        Assert.False(client.IsConfiguredEndpointHost("[fe80::1%252]"));
+    }
+
+    [Theory]
+    [InlineData("[::1]", "::1")]
+    [InlineData("::1", "::1")]
+    [InlineData("[fe80::1%251]", "fe80::1%1")]
+    [InlineData("[fe80::1%1]", "fe80::1%1")]
+    [InlineData("127.0.0.1", "127.0.0.1")]
+    public void TryParseLiteralAddress_NormalizesBracketsAndZoneIds(
+        string host,
+        string expectedAddress
+    )
+    {
+        Assert.True(DotRocksStreamLoadClient.TryParseLiteralAddress(host, out IPAddress? address));
+
+        Assert.Equal(IPAddress.Parse(expectedAddress), address);
+    }
+
+    [Theory]
+    [InlineData("starrocks.local")]
+    [InlineData("[starrocks.local]")]
+    [InlineData("[::1]x")]
+    [InlineData("")]
+    public void TryParseLiteralAddress_RejectsAnythingThatIsNotALiteral(string host) =>
+        Assert.False(DotRocksStreamLoadClient.TryParseLiteralAddress(host, out _));
+
+    [Fact]
+    public async Task DefaultHttpClient_ConnectsToAnIpv6LiteralEndpoint()
+    {
+        // Exercises the real connect callback: an IPv6 literal endpoint is connected to as an
+        // address and is not resolved as a host name.
+        using var listener = new TcpListener(IPAddress.IPv6Loopback, 0);
+        try
+        {
+            listener.Start();
+        }
+        catch (SocketException exception)
+        {
+            Assert.Skip("This host has no IPv6 loopback address: " + exception.Message);
+            return;
+        }
+
+        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        Task<TcpClient> acceptance = listener.AcceptTcpClientAsync(cancellationToken).AsTask();
+        using DotRocksStreamLoadClient client = CreateVettingClient($"http://[::1]:{port}");
+        using HttpClient transport = client.CreateDefaultHttpClient();
+        Task<HttpResponseMessage> request = transport.GetAsync(
+            new Uri($"http://[::1]:{port}/"),
+            cancellationToken
+        );
+        using (TcpClient accepted = await acceptance.ConfigureAwait(true))
+        {
+            await RespondWithOkAsync(accepted, cancellationToken).ConfigureAwait(true);
+        }
+
+        using HttpResponseMessage response = await request.ConfigureAwait(true);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    private static async Task RespondWithOkAsync(
+        TcpClient client,
+        CancellationToken cancellationToken
+    )
+    {
+        using NetworkStream stream = client.GetStream();
+        using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
+
+        // Drain the request head so the client reads the response instead of a connection reset.
+        while (
+            !string.IsNullOrEmpty(
+                await reader.ReadLineAsync(cancellationToken).ConfigureAwait(false)
+            )
+        ) { }
+
+        await stream
+            .WriteAsync(
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(),
+                cancellationToken
+            )
+            .ConfigureAwait(false);
+        await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
     }
 
     [Fact]
