@@ -8,6 +8,12 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+### Fixed
+- Load `DotRocks.Analyzers` and `DotRocks.Analyzers.CodeFixes` in the .NET 10 SDK. Their
+  Roslyn 5.12.0 reference was newer than the .NET 10 compiler, which skipped the assemblies
+  with CS9057; the shipped assemblies now reference Roslyn 5.9.0 from the latest .NET 10 SDK
+  (10.0.405). Older .NET 10 SDK feature bands must be updated to load the analyzers.
+
 ## [1.8.0] - 2026-12-10
 
 ### Added

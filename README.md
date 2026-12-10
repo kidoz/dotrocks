@@ -38,7 +38,7 @@ driver, and it is not a general-purpose MySQL driver.
 ## Requirements
 
 - Applications: .NET 10 or .NET 11
-- Building this repository: .NET 11 SDK (pinned via `global.json`) and .NET 10/11 runtimes
+- Building this repository: .NET 10/11 SDKs and runtimes (`global.json` selects .NET 11)
 - C# 14
 - StarRocks FE reachable on the MySQL protocol port (default 9030); Stream Load also
   needs the FE HTTP endpoint (default 8030)
@@ -47,6 +47,8 @@ Runtime packages contain both `net10.0` and `net11.0` assets. The EF Core provid
 package use EF Core 10.0.16 on .NET 10 and EF Core 11.0.1 on .NET 11. Keep your application's
 `Microsoft.EntityFrameworkCore.*` packages and `dotnet-ef` tool on the matching major version.
 Roslyn analyzer/code-fix assemblies remain `netstandard2.0` for compiler and IDE compatibility.
+They use the Roslyn version from the latest .NET 10 SDK, so older .NET 10 SDK feature bands must
+be updated to load them.
 
 ## Documentation
 

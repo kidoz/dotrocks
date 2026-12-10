@@ -122,6 +122,9 @@ public sealed class PackageContentTests
         Directory.CreateDirectory(consumerDirectory);
 
         await WriteConsumerProjectAsync(consumerDirectory, packageDirectory).ConfigureAwait(true);
+#if NET10_0
+        await WriteDotNet10SdkSelectionAsync(consumerDirectory).ConfigureAwait(true);
+#endif
 
         CommandResult restore = await RunDotnetAsync(
                 "restore Consumer.csproj --configfile NuGet.config --disable-build-servers",
@@ -142,6 +145,7 @@ public sealed class PackageContentTests
         Assert.Contains("DTR0003", build.Output, StringComparison.Ordinal);
         Assert.Contains("DTR0004", build.Output, StringComparison.Ordinal);
         Assert.DoesNotContain("CS8032", build.Output, StringComparison.Ordinal);
+        Assert.DoesNotContain("CS9057", build.Output, StringComparison.Ordinal);
         Assert.DoesNotContain("AD0001", build.Output, StringComparison.Ordinal);
         CommandResult run = await RunDotnetAsync(
                 "run --project Consumer.csproj --no-build",
@@ -562,6 +566,34 @@ public sealed class PackageContentTests
             .ConfigureAwait(true);
     }
 
+    private static async Task WriteDotNet10SdkSelectionAsync(string consumerDirectory)
+    {
+        CommandResult result = await RunDotnetAsync("--list-sdks").ConfigureAwait(true);
+        AssertCommandSucceeded(result);
+        Version? sdkVersion = result
+            .Output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(line =>
+                Version.TryParse(line.Split(' ')[0], out Version? version) ? version : null
+            )
+            .Where(version => version?.Major == 10)
+            .Max();
+        Assert.NotNull(sdkVersion);
+
+        await File.WriteAllTextAsync(
+                Path.Combine(consumerDirectory, "global.json"),
+                $$"""
+                {
+                  "sdk": {
+                    "version": "{{sdkVersion}}",
+                    "rollForward": "disable"
+                  }
+                }
+                """,
+                TestContext.Current.CancellationToken
+            )
+            .ConfigureAwait(true);
+    }
+
     private static string CreateNuGetConfig(string packageDirectory) =>
         new XDocument(
             new XElement(
@@ -788,6 +820,9 @@ public sealed class PackageContentTests
             WorkingDirectory = workingDirectory ?? FindRepositoryRoot(),
         };
         process.StartInfo.Environment["DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"] = "1";
+        // An outer dotnet test must not force its SDK targets onto the consumer's selected SDK.
+        process.StartInfo.Environment.Remove("MSBuildSDKsPath");
+        process.StartInfo.Environment.Remove("MSBuildExtensionsPath");
         if (workingDirectory is not null)
         {
             process.StartInfo.Environment["NUGET_PACKAGES"] = Path.Combine(
