@@ -935,6 +935,72 @@ public sealed class DotRocksStreamLoadClient : IDisposable
             : HostClass.Public;
     }
 
+    // IANA IPv4 special-purpose blocks that are never a backend address
+    // (https://www.iana.org/assignments/iana-ipv4-special-registry/). RFC 1918 private space is
+    // deliberately absent: real StarRocks BE nodes commonly live on private addresses. Each entry
+    // is the leading bytes of the block and the length of the block in bits.
+    private static readonly (byte[] Network, int PrefixLength)[] BlockedIpv4Ranges =
+    [
+        ([0, 0], 8), // "this network"
+        ([100, 64], 10), // shared address space (includes 100.100.100.200)
+        ([169, 254], 16), // link-local (includes the 169.254.169.254 cloud-metadata address)
+        ([192, 0, 0], 24), // IETF protocol assignments
+        ([192, 0, 2], 24), // documentation, TEST-NET-1
+        ([192, 88, 99], 24), // 6to4 relay anycast, deprecated
+        ([198, 18], 15), // benchmarking
+        ([198, 51, 100], 24), // documentation, TEST-NET-2
+        ([203, 0, 113], 24), // documentation, TEST-NET-3
+        ([224], 4), // multicast
+        ([240], 4), // reserved, including broadcast
+    ];
+
+    // The same for IPv6 (https://www.iana.org/assignments/iana-ipv6-special-registry/), plus the
+    // deprecated site-local and IPv4-compatible blocks, which are no longer listed but are not
+    // routable either.
+    // Unique-local (fc00::/7) is blocked although IPv4 private space is not, because the IPv6
+    // cloud-metadata endpoint (AWS's fd00:ec2::254) is a unique-local address; an FE redirect to
+    // it would otherwise forward credentials to the metadata service. IPv6 unique-local BE nodes
+    // reachable via redirect are not a supported deployment; use a direct endpoint for those.
+    private static readonly (byte[] Network, int PrefixLength)[] BlockedIpv6Ranges =
+    [
+        ([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 96), // IPv4-compatible (deprecated) and unspecified
+        ([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], 64), // discard-only, 100::/64
+        ([0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01], 64), // dummy, 100:0:0:1::/64
+        ([0x20, 0x01, 0x00], 23), // IETF protocol assignments: Teredo, benchmarking, ORCHID
+        ([0x20, 0x01, 0x0d, 0xb8], 32), // documentation, 2001:db8::/32
+        ([0x3f, 0xff, 0x00], 20), // documentation, 3fff::/20
+        ([0x5f, 0x00], 16), // segment-routing SIDs, 5f00::/16
+        ([0xfe, 0x80], 10), // link-local
+        ([0xfe, 0xc0], 10), // site-local, deprecated
+        ([0xfc, 0x00], 7), // unique-local
+        ([0xff, 0x00], 8), // multicast
+    ];
+
+    // True when the first prefixLength bits of the address equal those of the network. The network
+    // is given as the bytes its prefix covers, rounded up to whole bytes.
+    private static bool HasPrefix(
+        ReadOnlySpan<byte> address,
+        ReadOnlySpan<byte> network,
+        int prefixLength
+    )
+    {
+        int wholeBytes = prefixLength / 8;
+        if (!address[..wholeBytes].SequenceEqual(network[..wholeBytes]))
+        {
+            return false;
+        }
+
+        int remainingBits = prefixLength % 8;
+        if (remainingBits == 0)
+        {
+            return true;
+        }
+
+        // Only the leading bits of the partial byte belong to the prefix.
+        int mask = (0xFF << (8 - remainingBits)) & 0xFF;
+        return (address[wholeBytes] & mask) == (network[wholeBytes] & mask);
+    }
+
     private static HostClass ClassifyAddress(IPAddress address)
     {
         // Normalize an IPv4-mapped IPv6 literal (e.g. ::ffff:127.0.0.1 or ::ffff:169.254.169.254)
@@ -946,16 +1012,24 @@ public sealed class DotRocksStreamLoadClient : IDisposable
         else if (address.AddressFamily == AddressFamily.InterNetworkV6)
         {
             byte[] bytes = address.GetAddressBytes();
-            // RFC 6052 well-known NAT64 prefix and RFC 3056 6to4 embed an IPv4 destination.
-            if (
-                bytes
-                    .AsSpan(0, 12)
-                    .SequenceEqual(new byte[] { 0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 })
-            )
+
+            // A blocked IPv4 target must stay blocked when it is spelled through an address that
+            // embeds it. The RFC 6052 well-known prefix uses the last four bytes.
+            if (HasPrefix(bytes, [0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0], 96))
             {
                 return ClassifyAddress(new IPAddress(bytes.AsSpan(12, 4)));
             }
-            if (bytes[0] == 0x20 && bytes[1] == 0x02)
+
+            // RFC 8215 local-use NAT64 uses the RFC 6052 /48 layout: two IPv4 bytes, the u byte,
+            // then the other two. The suffix does not participate in address classification.
+            if (HasPrefix(bytes, [0x00, 0x64, 0xff, 0x9b, 0x00, 0x01], 48))
+            {
+                byte[] embedded = [bytes[6], bytes[7], bytes[9], bytes[10]];
+                return ClassifyAddress(new IPAddress(embedded));
+            }
+
+            // RFC 3056 6to4 carries its IPv4 destination in the second through fifth bytes.
+            if (HasPrefix(bytes, [0x20, 0x02], 16))
             {
                 return ClassifyAddress(new IPAddress(bytes.AsSpan(2, 4)));
             }
@@ -966,34 +1040,14 @@ public sealed class DotRocksStreamLoadClient : IDisposable
             return HostClass.Loopback;
         }
 
-        if (
-            address.Equals(IPAddress.Any)
-            || address.Equals(IPAddress.IPv6Any)
-            || address.IsIPv6LinkLocal
-            || address.IsIPv6Multicast
-            // IPv6 unique-local (fc00::/7). Unlike IPv4 RFC 1918 (allowed below), ULA is blocked
-            // because the IPv6 cloud-metadata endpoint (AWS's fd00:ec2::254) is a ULA address; an
-            // FE redirect to it would otherwise forward credentials to the metadata service. IPv6
-            // ULA-addressed BE nodes reachable via redirect are not a supported deployment — use a
-            // direct endpoint for those.
-            || address.IsIPv6UniqueLocal
-        )
+        byte[] octets = address.GetAddressBytes();
+        (byte[] Network, int PrefixLength)[] ranges =
+            address.AddressFamily == AddressFamily.InterNetwork
+                ? BlockedIpv4Ranges
+                : BlockedIpv6Ranges;
+        foreach ((byte[] network, int prefixLength) in ranges)
         {
-            return HostClass.Blocked;
-        }
-
-        if (address.AddressFamily == AddressFamily.InterNetwork)
-        {
-            byte[] octets = address.GetAddressBytes();
-
-            // IPv4 link-local 169.254.0.0/16 (includes the 169.254.169.254 cloud-metadata address)
-            // and multicast 224.0.0.0/4. RFC 1918 private ranges are deliberately NOT blocked,
-            // since real StarRocks BE nodes commonly live on private addresses.
-            if (
-                (octets[0] == 169 && octets[1] == 254)
-                || octets[0] is 0 or >= 224
-                || (octets[0] == 100 && octets[1] is >= 64 and <= 127)
-            )
+            if (HasPrefix(octets, network, prefixLength))
             {
                 return HostClass.Blocked;
             }

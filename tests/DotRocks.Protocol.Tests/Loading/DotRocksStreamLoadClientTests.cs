@@ -885,6 +885,43 @@ public sealed class DotRocksStreamLoadClientTests
     }
 
     [Theory]
+    // Redirect targets in special-purpose blocks are refused before any credential leaves.
+    [InlineData("http://[fec0::1]:8040/api/warehouse/events/_stream_load")]
+    [InlineData("http://[2001:db8::1]:8040/api/warehouse/events/_stream_load")]
+    [InlineData("http://[64:ff9b:1:a9fe:a9:fe00::]:8040/api/warehouse/events/_stream_load")]
+    [InlineData("http://203.0.113.1:8040/api/warehouse/events/_stream_load")]
+    [InlineData("http://198.18.0.1:8040/api/warehouse/events/_stream_load")]
+    public async Task LoadCsvAsync_RedirectToSpecialPurposeAddress_ThrowsBeforeForwardingAuth(
+        string redirectTarget
+    )
+    {
+        using var handler = new SingleRedirectHandler(new Uri(redirectTarget));
+        using var httpClient = new HttpClient(handler);
+        using var client = CreateClient(httpClient);
+        using var payload = new MemoryStream(Encoding.UTF8.GetBytes("1,one\\n"));
+
+        DotRocksStreamLoadException exception = await Assert
+            .ThrowsAsync<DotRocksStreamLoadException>(async () =>
+                await client
+                    .LoadCsvAsync(
+                        "warehouse",
+                        "events",
+                        payload,
+                        cancellationToken: TestContext.Current.CancellationToken
+                    )
+                    .ConfigureAwait(true)
+            )
+            .ConfigureAwait(true);
+
+        Assert.Contains(
+            "refuses to forward credentials",
+            exception.Message,
+            StringComparison.OrdinalIgnoreCase
+        );
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
     // IPv4-mapped IPv6 literals must be normalized before the range checks, or a mapped loopback /
     // link-local address would slip past the IPv4-only octet check.
     [InlineData("http://[::ffff:127.0.0.1]:8040/api/warehouse/events/_stream_load")]
@@ -933,6 +970,38 @@ public sealed class DotRocksStreamLoadClientTests
     [InlineData("fd00:ec2::254")] // IPv6 unique-local: AWS IMDS metadata endpoint
     [InlineData("fc00::1")] // IPv6 unique-local
     [InlineData("fe80::1")] // IPv6 link-local
+    [InlineData("fec0::1")] // IPv6 site-local, deprecated
+    [InlineData("ff02::1")] // IPv6 multicast
+    [InlineData("::192.0.2.1")] // IPv4-compatible, deprecated
+    [InlineData("64:ff9b:1:a9fe:a9:fe00::")] // RFC 8215 local-use NAT64 carrying a link-local address
+    [InlineData("64:ff9b:1:a9fe:a9:fe00:808:808")] // RFC 6052 /48 layout with a non-zero suffix
+    [InlineData("64:ff9b:1:6464:64:c800::")] // RFC 8215 local-use NAT64 carrying the 100.100.100.200 metadata address
+    [InlineData("64:ff9b::c000:201")] // well-known NAT64 carrying a documentation address
+    [InlineData("2002:c612:1::")] // 6to4 carrying a benchmarking address
+    [InlineData("100::1")] // discard-only
+    [InlineData("2001::1")] // IETF protocol assignments (Teredo)
+    [InlineData("2001:2::1")] // IETF protocol assignments (benchmarking)
+    [InlineData("2001:db8::1")] // documentation
+    [InlineData("3fff::1")] // documentation
+    [InlineData("5f00::1")] // segment-routing SIDs
+    [InlineData("192.0.0.1")] // IETF protocol assignments
+    [InlineData("192.0.2.1")] // documentation, TEST-NET-1
+    [InlineData("192.88.99.1")] // 6to4 relay anycast, deprecated
+    [InlineData("198.18.0.1")] // benchmarking
+    [InlineData("198.51.100.1")] // documentation, TEST-NET-2
+    [InlineData("203.0.113.1")] // documentation, TEST-NET-3
+    // The edges of the blocks, inside and out.
+    [InlineData("2001:1ff:ffff::1")] // last address of 2001::/23
+    [InlineData("2001:db8:ffff::1")] // last address of 2001:db8::/32
+    [InlineData("3fff:fff:ffff::1")] // last address of 3fff::/20
+    [InlineData("5f00:ffff::1")] // last address of 5f00::/16
+    [InlineData("feff::1")] // last address of fec0::/10
+    [InlineData("64:ff9b:1:0:ffff:ffff:a9fe:a9fe")] // local-use NAT64, arbitrary middle bits
+    [InlineData("100.64.0.0")] // first address of 100.64.0.0/10
+    [InlineData("100.127.255.255")] // last address of 100.64.0.0/10
+    [InlineData("100::")] // first address of 100::/64
+    [InlineData("100:0:0:0:ffff:ffff:ffff:ffff")] // last address of 100::/64
+    [InlineData("100:0:0:1::1")] // dummy IPv6 prefix, 100:0:0:1::/64
     public void ConnectVetting_BlockedAddress_ThrowsRegardlessOfEndpoint(string address)
     {
         using DotRocksStreamLoadClient client = CreateVettingClient("http://starrocks.local:8030");
@@ -973,9 +1042,35 @@ public sealed class DotRocksStreamLoadClientTests
     {
         using DotRocksStreamLoadClient client = CreateVettingClient("http://starrocks.local:8030");
 
-        // Public and RFC 1918 private addresses (real BE nodes) are allowed.
-        client.EnsureConnectAddressAllowed(IPAddress.Parse("203.0.113.10"));
+        // Public and RFC 1918 private addresses (real BE nodes) are allowed. Nothing is dialed;
+        // the addresses only pass through the classifier.
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("8.8.8.8"));
         client.EnsureConnectAddressAllowed(IPAddress.Parse("10.0.0.5"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("172.16.0.5"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("192.168.1.5"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("2606:4700:4700::1111"));
+
+        // The policy for a decoded address follows that address: private stays allowed. Each
+        // embedding uses its own layout rather than treating every suffix as an IPv4 address.
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("64:ff9b::a00:5"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("64:ff9b:1:a00:0:500::"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("2002:a00:5::"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("2002:808:808::"));
+
+        // 2620:4f:8000::/48 is a special-purpose block that is globally reachable (AS112).
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("2620:4f:8000::1"));
+
+        // The first address beyond each block is ordinary space again.
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("2001:200::1"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("2001:db9::1"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("3fff:1000::1"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("5f01::1"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("100:0:0:2::1"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("64:ff9b:2::1"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("100.63.255.255"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("100.128.0.0"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("198.17.255.255"));
+        client.EnsureConnectAddressAllowed(IPAddress.Parse("198.20.0.0"));
     }
 
     [Fact]
