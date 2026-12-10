@@ -209,6 +209,69 @@ public sealed class ReviewRegressionTests
         );
     }
 
+    // Prepare() must not change what a parameterless command means: StarRocks reads "@name" as a
+    // session variable when no parameter claims the name.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "Both statements are fixed test SQL literals."
+    )]
+    public async Task SessionVariableInAParameterlessCommand_RunsWithOrWithoutPrepare(bool prepare)
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+
+        command.CommandText = "SET @review_tenant = 7";
+        if (prepare)
+        {
+            await command.PrepareAsync(token).ConfigureAwait(true);
+        }
+
+        await command.ExecuteNonQueryAsync(token).ConfigureAwait(true);
+
+        command.CommandText = "SELECT @review_tenant + 1";
+        if (prepare)
+        {
+            await command.PrepareAsync(token).ConfigureAwait(true);
+        }
+
+        Assert.Equal(
+            8L,
+            Convert.ToInt64(
+                await command.ExecuteScalarAsync(token).ConfigureAwait(true),
+                System.Globalization.CultureInfo.InvariantCulture
+            )
+        );
+    }
+
+    [Fact]
+    public async Task PositionalPlaceholderInAParameterlessCommand_IsRejectedBeforeItReachesStarRocks()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT ?";
+
+        // StarRocks evaluates a bare "?" as NULL, so a forgotten parameter would fail silently.
+        NotSupportedException exception = await Assert
+            .ThrowsAsync<NotSupportedException>(() => command.ExecuteNonQueryAsync(token))
+            .ConfigureAwait(true);
+
+        Assert.Contains(
+            "Positional parameter placeholders are not supported",
+            exception.Message,
+            StringComparison.Ordinal
+        );
+    }
+
     private static async Task<string> ScalarTextAsync(
         DotRocksConnection connection,
         string sql,

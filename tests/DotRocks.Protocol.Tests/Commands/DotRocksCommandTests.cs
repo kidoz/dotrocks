@@ -1,6 +1,8 @@
 using System.Data;
 using System.Data.Common;
+using System.Diagnostics.CodeAnalysis;
 using DotRocks.Data;
+using DotRocks.Protocol.Tests.TestInfrastructure;
 using Xunit;
 
 namespace DotRocks.Protocol.Tests.Commands;
@@ -82,15 +84,100 @@ public sealed class DotRocksCommandTests
     }
 
     [Fact]
-    public void Prepare_RejectsMissingParameter()
+    public void Prepare_RejectsAMissingParameterWhenOthersAreProvided()
     {
-        using var command = new DotRocksCommand { CommandText = "SELECT @missing" };
+        using var command = new DotRocksCommand { CommandText = "SELECT @id, @missing" };
+        command.Parameters.Add(new DotRocksParameter { ParameterName = "id", Value = 1 });
 
         InvalidOperationException exception = Assert.Throws<InvalidOperationException>(
             command.Prepare
         );
 
         Assert.Contains("@missing", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "The command text is a fixed literal and the server is the in-process fake."
+    )]
+    public async Task ParameterlessCommand_SendsSessionVariablesAsWrittenWithOrWithoutPrepare(
+        bool prepare
+    )
+    {
+        string? received = null;
+        using var server = FakeStarRocksServer.Start(async stream =>
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            received = await FakeStarRocksServer
+                .ReadCommandAndReplyOkAsync(stream)
+                .ConfigureAwait(true);
+        });
+        using var connection = new DotRocksConnection(server.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SET @tenant = 7";
+        if (prepare)
+        {
+            await command.PrepareAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+        }
+
+        await command
+            .ExecuteNonQueryAsync(TestContext.Current.CancellationToken)
+            .ConfigureAwait(true);
+
+        // Prepare() must not change what the command means: with no parameter added, "@tenant"
+        // is a StarRocks session variable on both paths.
+        Assert.Equal("SET @tenant = 7", received);
+    }
+
+    [Fact]
+    [SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "The command text is a fixed literal and the server is the in-process fake."
+    )]
+    public async Task ParameterAddedAfterAPrepareWithoutParameters_BindsLikeAnUnpreparedCommand()
+    {
+        string? receivedFromPrepared = null;
+        string? receivedFromUnprepared = null;
+        using var server = FakeStarRocksServer.Start(async stream =>
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            receivedFromPrepared = await FakeStarRocksServer
+                .ReadCommandAndReplyOkAsync(stream)
+                .ConfigureAwait(true);
+            receivedFromUnprepared = await FakeStarRocksServer
+                .ReadCommandAndReplyOkAsync(stream)
+                .ConfigureAwait(true);
+        });
+        using var connection = new DotRocksConnection(server.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+
+        using (var prepared = connection.CreateCommand())
+        {
+            prepared.CommandText = "SELECT @value";
+            await prepared.PrepareAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+            prepared.Parameters.Add(new DotRocksParameter { ParameterName = "value", Value = 1 });
+            await prepared
+                .ExecuteNonQueryAsync(TestContext.Current.CancellationToken)
+                .ConfigureAwait(true);
+        }
+
+        using (var unprepared = connection.CreateCommand())
+        {
+            unprepared.CommandText = "SELECT @value";
+            unprepared.Parameters.Add(new DotRocksParameter { ParameterName = "value", Value = 1 });
+            await unprepared
+                .ExecuteNonQueryAsync(TestContext.Current.CancellationToken)
+                .ConfigureAwait(true);
+        }
+
+        Assert.Equal("SELECT 1", receivedFromPrepared);
+        Assert.Equal(receivedFromUnprepared, receivedFromPrepared);
     }
 
     [Fact]

@@ -297,15 +297,78 @@ public sealed class CommandTextParameterBinderTests
     }
 
     [Fact]
-    public void Prepare_RejectsMissingParameters()
+    public void Prepare_WithNoParameters_LeavesAtNamesAsWritten()
     {
-        using var command = new DotRocksCommand { CommandText = "SELECT @missing" };
+        using var command = new DotRocksCommand { CommandText = "SET @tenant = 7" };
+
+        PreparedCommandText prepared = CommandTextParameterBinder.Prepare(
+            command.CommandText,
+            command.Parameters
+        );
+
+        // With nothing to bind, "@name" is a StarRocks session variable, exactly as it is for a
+        // command that was never prepared. Demanding a parameter for it made Prepare() change
+        // what the command means.
+        Assert.Equal("SET @tenant = 7", prepared.CommandText);
+        Assert.Empty(prepared.ParameterNames);
+        Assert.False(prepared.HasPlaceholders);
+        Assert.Equal(
+            "SET @tenant = 7",
+            CommandTextParameterBinder.BindPrepared(prepared, command.Parameters)
+        );
+    }
+
+    [Fact]
+    public void Prepare_RejectsAMissingParameterWhenOthersAreProvided()
+    {
+        using var command = new DotRocksCommand { CommandText = "SELECT @id, @missing" };
+        Add(command, "id", 1);
 
         InvalidOperationException exception = Assert.Throws<InvalidOperationException>(() =>
             CommandTextParameterBinder.Prepare(command.CommandText, command.Parameters)
         );
 
         Assert.Contains("@missing", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("SELECT ?")]
+    [InlineData("SELECT 1; SELECT ?")]
+    [InlineData("SET @tenant = 7; SELECT ?")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "Test command text comes from inline test data, not user input."
+    )]
+    public void Bind_WithoutParameters_RejectsAPositionalPlaceholder(string sql)
+    {
+        using var command = new DotRocksCommand { CommandText = sql };
+
+        // The text protocol cannot bind a "?", and StarRocks evaluates a bare one as NULL, so a
+        // forgotten parameter would otherwise fail without an error.
+        Assert.Throws<NotSupportedException>(() =>
+            CommandTextParameterBinder.Bind(command.CommandText, command.Parameters)
+        );
+    }
+
+    [Theory]
+    [InlineData("SELECT '?'")]
+    [InlineData("SELECT \"?\"")]
+    [InlineData("SELECT `a?b`")]
+    [InlineData("SELECT 1 -- ?")]
+    [InlineData("SELECT 1 /* ? */")]
+    [InlineData("SELECT * FROM t WHERE a = 'is it?' AND b = @rank")]
+    [InlineData("SELECT @@version, @rank")]
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "Test command text comes from inline test data, not user input."
+    )]
+    public void Bind_WithoutParameters_SendsTextWithNoPlaceholderAsWritten(string sql)
+    {
+        using var command = new DotRocksCommand { CommandText = sql };
+
+        Assert.Equal(sql, CommandTextParameterBinder.Bind(command.CommandText, command.Parameters));
     }
 
     [Fact]

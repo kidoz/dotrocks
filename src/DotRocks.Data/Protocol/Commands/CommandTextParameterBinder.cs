@@ -13,6 +13,9 @@ internal static class CommandTextParameterBinder
 
         if (parameters.Count == 0)
         {
+            // Nothing is bound, so "@name" is a StarRocks session variable and the text is sent
+            // as written, exactly as it is for a command that was prepared without parameters.
+            EnsureParameterlessTextIsSendable(commandText);
             return commandText;
         }
 
@@ -26,6 +29,20 @@ internal static class CommandTextParameterBinder
     {
         ArgumentNullException.ThrowIfNull(commandText);
         ArgumentNullException.ThrowIfNull(parameters);
+
+        if (parameters.Count == 0)
+        {
+            // With nothing to bind there is no placeholder to find, and "@name" must keep the
+            // meaning it has for an unprepared command: a StarRocks session variable. Demanding a
+            // parameter for every "@name" made a command that ran without Prepare() fail with it.
+            EnsureParameterlessTextIsSendable(commandText);
+            return new PreparedCommandText(
+                commandText,
+                [],
+                HasPlaceholders: false,
+                [new CommandTextSegment(0, commandText.Length, null)]
+            );
+        }
 
         EnsureSingleStatement(commandText);
 
@@ -208,6 +225,56 @@ internal static class CommandTextParameterBinder
         }
 
         return builder.ToString();
+    }
+
+    // A parameterless command is sent as written. The one thing it cannot mean is a positional
+    // placeholder, which the text protocol has no way to bind: StarRocks evaluates a bare "?" as
+    // NULL instead of rejecting the statement, so a forgotten parameter would fail silently.
+    private static void EnsureParameterlessTextIsSendable(string commandText)
+    {
+        EnsureSingleStatement(commandText);
+        if (ContainsPositionalPlaceholder(commandText))
+        {
+            throw new NotSupportedException(
+                "Positional parameter placeholders are not supported. Use named @parameter placeholders."
+            );
+        }
+    }
+
+    // True when a "?" outside string literals, quoted identifiers, and comments reaches the
+    // server. Most command text has no "?" at all, so that case ends with one vectorized scan.
+    private static bool ContainsPositionalPlaceholder(string commandText)
+    {
+        if (!commandText.Contains('?', StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        for (int index = 0; index < commandText.Length; index++)
+        {
+            switch (commandText[index])
+            {
+                case '\'':
+                    SkipQuotedRegion(commandText, ref index, '\'', backslashEscapes: true);
+                    break;
+                case '"':
+                    SkipQuotedRegion(commandText, ref index, '"', backslashEscapes: true);
+                    break;
+                case '`':
+                    SkipQuotedRegion(commandText, ref index, '`', backslashEscapes: false);
+                    break;
+                case '-' when IsNext(commandText, index, '-'):
+                    SkipLineComment(commandText, ref index);
+                    break;
+                case '/' when IsNext(commandText, index, '*'):
+                    SkipBlockComment(commandText, ref index);
+                    break;
+                case '?':
+                    return true;
+            }
+        }
+
+        return false;
     }
 
     private static bool ContainsOrdinalIgnoreCase(IReadOnlyList<string> names, string value)

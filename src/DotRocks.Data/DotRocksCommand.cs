@@ -524,6 +524,10 @@ public sealed class DotRocksCommand : DbCommand
         if (
             _preparedCommand is not null
             && string.Equals(_preparedCommand.CommandText, CommandText, StringComparison.Ordinal)
+            // A template made without parameters treats "@name" as text. Once parameters are
+            // supplied it must be lexed again, so "@name" is a placeholder exactly as it is for a
+            // command that was never prepared.
+            && (_preparedCommand.HasPlaceholders || _parameters.Count == 0)
         )
         {
             return CommandTextParameterBinder.BindPrepared(_preparedCommand, _parameters);
