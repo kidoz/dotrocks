@@ -1,6 +1,7 @@
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using DotRocks.FlightSql;
+using Grpc.Core;
 using Xunit;
 
 namespace DotRocks.FlightSql.Tests;
@@ -71,5 +72,35 @@ public sealed class FlightSqlSecurityTests
         );
 
         Assert.DoesNotContain("password", exception.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("\u2028")] // line separator
+    [InlineData("\u202E")] // right-to-left override
+    [InlineData("\u200B")] // zero-width space
+    public void Sanitize_RpcDetail_StripsLineSeparatorsAndBidiControls(string character)
+    {
+        var original = new RpcException(
+            new Status(StatusCode.Internal, "before" + character + "after")
+        );
+
+        RpcException sanitized = Assert.IsType<RpcException>(FlightSqlErrors.Sanitize(original));
+
+        Assert.Equal("before after", sanitized.Data["DotRocks.ServerMessage"]);
+        Assert.Equal("The Flight SQL operation failed.", sanitized.Status.Detail);
+    }
+
+    [Fact]
+    public void Sanitize_RpcDetail_TruncatesWithoutSplittingASurrogatePair()
+    {
+        // The bound of 4096 characters falls between the two halves of the emoji.
+        string detail = new string('a', 4095) + "😀tail";
+        var original = new RpcException(new Status(StatusCode.Internal, detail));
+
+        RpcException sanitized = Assert.IsType<RpcException>(FlightSqlErrors.Sanitize(original));
+
+        string bounded = Assert.IsType<string>(sanitized.Data["DotRocks.ServerMessage"]);
+        Assert.Equal(4095, bounded.Length);
+        Assert.Equal(new string('a', 4095), bounded);
     }
 }

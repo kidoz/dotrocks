@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using DotRocks.Data.Protocol;
 using DotRocks.Data.Protocol.Serialization;
@@ -82,27 +83,30 @@ internal static class ResultPacket
 
     // Server text is opt-in diagnostic data and can contain secrets. Even there, replace control
     // characters so copying it into diagnostic output cannot forge lines or terminal escapes.
-    private static string SanitizeServerMessage(string message)
+    // Unicode format characters go for the same reason: the line and paragraph separators U+2028
+    // and U+2029 start a new line in many viewers, and bidi controls and zero-width characters can
+    // hide or reorder what a reader believes the text says. Shared with the Flight SQL transport.
+    internal static string SanitizeServerMessage(string message)
     {
-        int controlIndex = -1;
+        int unsafeIndex = -1;
         for (int i = 0; i < message.Length; i++)
         {
-            if (char.IsControl(message[i]))
+            if (IsUnsafeDiagnosticCharacter(message[i]))
             {
-                controlIndex = i;
+                unsafeIndex = i;
                 break;
             }
         }
 
-        if (controlIndex < 0)
+        if (unsafeIndex < 0)
         {
             return message;
         }
 
         char[] sanitized = message.ToCharArray();
-        for (int i = controlIndex; i < sanitized.Length; i++)
+        for (int i = unsafeIndex; i < sanitized.Length; i++)
         {
-            if (char.IsControl(sanitized[i]))
+            if (IsUnsafeDiagnosticCharacter(sanitized[i]))
             {
                 sanitized[i] = ' ';
             }
@@ -110,6 +114,13 @@ internal static class ResultPacket
 
         return new string(sanitized);
     }
+
+    private static bool IsUnsafeDiagnosticCharacter(char character) =>
+        char.IsControl(character)
+        || char.GetUnicodeCategory(character)
+            is UnicodeCategory.Format
+                or UnicodeCategory.LineSeparator
+                or UnicodeCategory.ParagraphSeparator;
 
     public static OkResult ReadOk(ReadOnlySpan<byte> payload)
     {

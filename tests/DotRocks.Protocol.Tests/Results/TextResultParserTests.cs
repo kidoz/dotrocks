@@ -348,6 +348,45 @@ public sealed class TextResultParserTests
         Assert.Contains("FAKE LOG ENTRY", exception.ServerMessage, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData('\u2028')] // line separator
+    [InlineData('\u2029')] // paragraph separator
+    [InlineData('\u202A')] // left-to-right embedding
+    [InlineData('\u202B')] // right-to-left embedding
+    [InlineData('\u202C')] // pop directional formatting
+    [InlineData('\u202D')] // left-to-right override
+    [InlineData('\u202E')] // right-to-left override
+    [InlineData('\u2066')] // left-to-right isolate
+    [InlineData('\u2069')] // pop directional isolate
+    [InlineData('\u200B')] // zero-width space
+    [InlineData('\u200D')] // zero-width joiner
+    [InlineData('\uFEFF')] // zero-width no-break space
+    [InlineData('\u00AD')] // soft hyphen
+    public void ReadError_StripsUnicodeFormatCharactersFromServerMessage(char character)
+    {
+        DotRocksException exception = ResultPacket.ReadError(
+            StarRocksPacketFactory.Error("before" + character + "after"),
+            connectionId: null
+        );
+
+        // Line separators start a new line in many viewers; bidi controls and zero-width
+        // characters can hide or reorder what a reader believes the text says.
+        Assert.Equal("before after", exception.ServerMessage);
+    }
+
+    [Fact]
+    public void ReadError_KeepsOrdinaryNonAsciiTextInServerMessage()
+    {
+        const string serverText = "Ошибка: 表 '用户' 😀 café";
+
+        DotRocksException exception = ResultPacket.ReadError(
+            StarRocksPacketFactory.Error(serverText),
+            connectionId: null
+        );
+
+        Assert.Equal(serverText, exception.ServerMessage);
+    }
+
     [Fact]
     public void ReadError_ServerEchoesSqlAndParameterValues_OrdinaryExceptionIsRedacted()
     {

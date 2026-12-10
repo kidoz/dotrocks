@@ -1,3 +1,4 @@
+using DotRocks.Data.Protocol.Results;
 using Grpc.Core;
 
 namespace DotRocks.FlightSql;
@@ -46,17 +47,29 @@ internal static class FlightSqlErrors
             ),
         };
 
+    private const int MaximumServerMessageLength = 4096;
+
     private static RpcException SanitizeRpc(RpcException original)
     {
         var sanitized = new RpcException(
             new Status(original.StatusCode, "The Flight SQL operation failed.")
         );
         // Explicit inspection only: Exception.ToString never includes Data. Bound the detail and
-        // remove terminal controls, but treat the remainder as sensitive server-supplied text.
+        // remove characters that could forge or disguise diagnostic output, but treat the
+        // remainder as sensitive server-supplied text.
         string detail = original.Data["DotRocks.ServerMessage"] as string ?? original.Status.Detail;
-        sanitized.Data["DotRocks.ServerMessage"] = new string(
-            detail.Take(4096).Where(character => !char.IsControl(character)).ToArray()
-        );
+        if (detail.Length > MaximumServerMessageLength)
+        {
+            detail = detail[..MaximumServerMessageLength];
+
+            // The cut must not leave half of a surrogate pair at the end.
+            if (char.IsHighSurrogate(detail[^1]))
+            {
+                detail = detail[..^1];
+            }
+        }
+
+        sanitized.Data["DotRocks.ServerMessage"] = ResultPacket.SanitizeServerMessage(detail);
         return sanitized;
     }
 
