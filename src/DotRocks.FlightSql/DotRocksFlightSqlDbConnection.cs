@@ -19,6 +19,12 @@ public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
     private ConnectionState _state;
     private int _disposed;
 
+    // Cancelled when the connection closes. Every reader a command leaves open links its stream
+    // token to it, so closing the connection stops the reader's Flight stream, and with it the
+    // query the server is still running, instead of leaving both until the reader is disposed.
+    // Open creates a fresh one for the next session.
+    private CancellationTokenSource _closedSignal = new();
+
     /// <summary>
     /// Initializes an ADO.NET connection backed by Arrow Flight SQL.
     /// </summary>
@@ -155,6 +161,8 @@ public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
             throw new InvalidOperationException("The Flight SQL connection is already open.");
         }
 
+        _closedSignal.Dispose();
+        _closedSignal = new CancellationTokenSource();
         _state = ConnectionState.Open;
     }
 
@@ -182,6 +190,7 @@ public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
         {
             _fallbackConnection?.Close();
             _state = ConnectionState.Closed;
+            CancelClosedSignal();
         }
     }
 
@@ -205,6 +214,7 @@ public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
             }
 
             _state = ConnectionState.Closed;
+            CancelClosedSignal();
         }
     }
 
@@ -352,6 +362,7 @@ public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
                 }
 
                 _fallbackOpenGate.Dispose();
+                _closedSignal.Dispose();
             }
         }
 
@@ -384,10 +395,25 @@ public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
 
             _fallbackOpenGate.Dispose();
             _state = ConnectionState.Closed;
+            CancelClosedSignal();
+            _closedSignal.Dispose();
         }
 
         await base.DisposeAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
+    }
+
+    internal CancellationToken ClosedSignalToken => _closedSignal.Token;
+
+    // Linked sources and gRPC do not throw from their cancellation callbacks, but Close and
+    // Dispose must never surface one: it would replace an exception already in flight.
+    private void CancelClosedSignal()
+    {
+        try
+        {
+            _closedSignal.Cancel();
+        }
+        catch (AggregateException) { }
     }
 
     [SuppressMessage(

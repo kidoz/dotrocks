@@ -273,6 +273,138 @@ public sealed partial class FlightSqlTransportTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [SuppressMessage(
+        "Usage",
+        "CA1849:Call async methods when in an async method",
+        Justification = "The theory deliberately verifies synchronous and asynchronous close."
+    )]
+    public async Task ClosingTheConnection_StopsTheReaderItLeftOpen(bool closeAsync)
+    {
+        using IHost host = CreateHost();
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        await host.StartAsync(cancellationToken).ConfigureAwait(true);
+
+        try
+        {
+            var options = new DotRocksFlightSqlOptions(GetServerAddress(host), "root", "secret")
+            {
+                AllowInsecureTransport = true,
+            };
+            await using var connection = new DotRocksFlightSqlDbConnection(options);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(true);
+            await using DotRocksFlightSqlCommand command = connection.CreateCommand();
+            command.CommandText = "SELECT blocking";
+            Task<DbDataReader> pendingExecute = command.ExecuteReaderAsync(CancellationToken.None);
+            await GetQueryCapture(host)
+                .DoGetStarted.Task.WaitAsync(cancellationToken)
+                .ConfigureAwait(true);
+
+            // Without this, the reader's stream, and the query the server is still running for it,
+            // would outlive the connection until the reader itself were disposed.
+            if (closeAsync)
+            {
+                await connection.CloseAsync().ConfigureAwait(true);
+            }
+            else
+            {
+                connection.Close();
+            }
+
+            await Assert
+                .ThrowsAnyAsync<OperationCanceledException>(() => pendingExecute)
+                .ConfigureAwait(true);
+            Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+
+            // Reopening gives the next session its own signal.
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(true);
+            command.CommandText = "SELECT value FROM test";
+            await using DbDataReader reader = await command
+                .ExecuteReaderAsync(cancellationToken)
+                .ConfigureAwait(true);
+            Assert.True(await reader.ReadAsync(cancellationToken).ConfigureAwait(true));
+            Assert.Equal(1, reader.GetInt32(0));
+        }
+        finally
+        {
+            await host.StopAsync(cancellationToken).ConfigureAwait(true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    [SuppressMessage(
+        "Usage",
+        "CA1849:Call async methods when in an async method",
+        Justification = "The theory deliberately verifies synchronous and asynchronous close."
+    )]
+    public async Task ReaderLeftOpenAcrossACloseAndReopen_StaysCancelledAndDisposesCleanly(
+        bool closeAsync
+    )
+    {
+        using IHost host = CreateHost();
+        CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+        await host.StartAsync(cancellationToken).ConfigureAwait(true);
+
+        try
+        {
+            var options = new DotRocksFlightSqlOptions(GetServerAddress(host), "root", "secret")
+            {
+                AllowInsecureTransport = true,
+            };
+            await using var connection = new DotRocksFlightSqlDbConnection(options);
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(true);
+            await using DotRocksFlightSqlCommand command = connection.CreateCommand();
+
+            // The first row has arrived and the server keeps the stream open, so this reader
+            // never reaches the end of its result.
+            command.CommandText = "SELECT stalled";
+            DbDataReader unfinished = await command
+                .ExecuteReaderAsync(cancellationToken)
+                .ConfigureAwait(true);
+            Assert.True(await unfinished.ReadAsync(cancellationToken).ConfigureAwait(true));
+            Assert.Equal(7, unfinished.GetInt32(0));
+
+            if (closeAsync)
+            {
+                await connection.CloseAsync().ConfigureAwait(true);
+            }
+            else
+            {
+                connection.Close();
+            }
+
+            await connection.OpenAsync(cancellationToken).ConfigureAwait(true);
+            await using DotRocksFlightSqlCommand second = connection.CreateCommand();
+            second.CommandText = "SELECT value FROM test";
+            await using (
+                DbDataReader fresh = await second
+                    .ExecuteReaderAsync(cancellationToken)
+                    .ConfigureAwait(true)
+            )
+            {
+                Assert.True(await fresh.ReadAsync(cancellationToken).ConfigureAwait(true));
+                Assert.Equal(1, fresh.GetInt32(0));
+            }
+
+            // The first reader was linked to the closed signal of the previous session, which
+            // the reopen disposed. It stays cancelled and still disposes cleanly.
+            await Assert
+                .ThrowsAnyAsync<OperationCanceledException>(() =>
+                    unfinished.ReadAsync(cancellationToken)
+                )
+                .ConfigureAwait(true);
+            await unfinished.DisposeAsync().ConfigureAwait(true);
+        }
+        finally
+        {
+            await host.StopAsync(cancellationToken).ConfigureAwait(true);
+        }
+    }
+
     [Fact]
     public async Task DataSource_AuthenticatesOnceAndReusesTheServerSession()
     {
@@ -738,8 +870,17 @@ public sealed partial class FlightSqlTransportTests
     {
         private const string ExpectedBasicAuthorization = "Basic cm9vdDpzZWNyZXQ=";
         private const string SessionAuthorization = "Bearer test-session";
+
+        // One batch of 8 MiB, several times gRPC's default 4 MiB receive limit.
+        public const int WideRows = 2048;
+        public const int WideValueLength = 4096;
+
         private static readonly Schema ResultSchema = new(
             [new Field("value", Int32Type.Default, false)],
+            null
+        );
+        private static readonly Schema WideSchema = new(
+            [new Field("value", StringType.Default, false)],
             null
         );
         private static readonly Schema WidgetSchema = new(
@@ -810,7 +951,9 @@ public sealed partial class FlightSqlTransportTests
 
             bool widgets = query.Contains("widgets", StringComparison.OrdinalIgnoreCase);
             bool blocking = query.Contains("blocking", StringComparison.OrdinalIgnoreCase);
+            bool stalled = query.Contains("stalled", StringComparison.OrdinalIgnoreCase);
             bool empty = query.Contains("empty", StringComparison.OrdinalIgnoreCase);
+            bool wide = query.Contains("wide", StringComparison.Ordinal);
             bool unavailableFetch = query.Contains(
                 "unavailable_fetch",
                 StringComparison.OrdinalIgnoreCase
@@ -818,11 +961,16 @@ public sealed partial class FlightSqlTransportTests
             string ticket =
                 widgets ? "widgets"
                 : blocking ? "blocking"
+                : stalled ? "stalled"
                 : empty ? "empty"
+                : wide ? "wide"
                 : query.Contains("null_value", StringComparison.Ordinal) ? "null"
                 : unavailableFetch ? "unavailable"
                 : "result";
-            Schema schema = widgets ? WidgetSchema : ResultSchema;
+            Schema schema =
+                widgets ? WidgetSchema
+                : wide ? WideSchema
+                : ResultSchema;
 
             // A multi-location endpoint advertises an address DotRocks cannot use (a Unix socket)
             // ahead of this server's own trusted address, as a StarRocks FE with mixed backends
@@ -881,12 +1029,40 @@ public sealed partial class FlightSqlTransportTests
                 return;
             }
 
+            if (ticketValue == "stalled")
+            {
+                // One row arrives, so the reader exists, and the stream then stays open.
+                using var stalledValues = new Int32Array.Builder().Append(7).Build();
+                using var stalledBatch = new RecordBatch(ResultSchema, [stalledValues], 1);
+                await responseStream.WriteAsync(stalledBatch).ConfigureAwait(false);
+                await Task.Delay(Timeout.InfiniteTimeSpan, context.CancellationToken)
+                    .ConfigureAwait(false);
+                return;
+            }
+
             if (ticketValue == "widgets")
             {
                 using var ids = new Int32Array.Builder().Append(1).Append(2).Build();
                 using var names = new StringArray.Builder().Append("alpha").Append("beta").Build();
                 using var widgetBatch = new RecordBatch(WidgetSchema, [ids, names], 2);
                 await responseStream.WriteAsync(widgetBatch).ConfigureAwait(false);
+                return;
+            }
+
+            if (ticketValue == "wide")
+            {
+                // StarRocks sizes record batches by row count, so wide rows make one message
+                // far larger than gRPC's default receive limit.
+                var value = new string('x', WideValueLength);
+                var builder = new StringArray.Builder();
+                for (int row = 0; row < WideRows; row++)
+                {
+                    builder.Append(value);
+                }
+
+                using var wideValues = builder.Build();
+                using var wideBatch = new RecordBatch(WideSchema, [wideValues], WideRows);
+                await responseStream.WriteAsync(wideBatch).ConfigureAwait(false);
                 return;
             }
 

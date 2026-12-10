@@ -35,15 +35,20 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
         DotRocksFlightSqlResult result,
         DbConnection? connectionToClose = null,
         IDisposable? executionScope = null,
-        CancellationToken commandCancellationToken = default
+        CancellationToken commandCancellationToken = default,
+        CancellationToken connectionClosedToken = default
     )
     {
         _result = result;
         _connectionToClose = connectionToClose;
         _executionScope = executionScope;
-        _streamCancellation = commandCancellationToken.CanBeCanceled
-            ? CancellationTokenSource.CreateLinkedTokenSource(commandCancellationToken)
-            : new CancellationTokenSource();
+        _streamCancellation =
+            commandCancellationToken.CanBeCanceled || connectionClosedToken.CanBeCanceled
+                ? CancellationTokenSource.CreateLinkedTokenSource(
+                    commandCancellationToken,
+                    connectionClosedToken
+                )
+                : new CancellationTokenSource();
         _schema =
             result.Schema
             ?? throw new InvalidOperationException(
@@ -409,12 +414,14 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
         DotRocksFlightSqlResult result,
         DbConnection? connectionToClose,
         IDisposable? executionScope,
-        CancellationToken commandCancellationToken
+        CancellationToken commandCancellationToken,
+        CancellationToken connectionClosedToken = default
     )
     {
         var reader = new DotRocksFlightSqlDataReader(
             result,
-            commandCancellationToken: commandCancellationToken
+            commandCancellationToken: commandCancellationToken,
+            connectionClosedToken: connectionClosedToken
         );
         try
         {
