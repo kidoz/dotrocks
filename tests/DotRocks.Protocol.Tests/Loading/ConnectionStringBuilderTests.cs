@@ -8,6 +8,23 @@ namespace DotRocks.Protocol.Tests.Loading;
 
 public sealed class ConnectionStringBuilderTests
 {
+    [Fact]
+    public void TimerOptions_RejectUnsupportedDurationsBeforeOpening()
+    {
+        using var connection = new DotRocksConnection();
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            connection.ConnectionString = "Connection Timeout=4294968"
+        );
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            connection.ConnectionString = "Connection Idle Timeout=4294968"
+        );
+        Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+        connection.ConnectionString = "Connection Timeout=4294967";
+        var builder = new DotRocksConnectionStringBuilder();
+        Assert.Throws<ArgumentOutOfRangeException>(() => builder.ConnectionTimeout = 4294968);
+        Assert.Throws<ArgumentOutOfRangeException>(() => builder.ConnectionIdleTimeout = 4294968);
+    }
+
     [Theory]
     [InlineData("Server=::1", "http://[::1]:8030/")]
     [InlineData(

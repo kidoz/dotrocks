@@ -36,6 +36,10 @@ internal sealed record DotRocksConnectionOptions(
     public const string DefaultServer = "127.0.0.1";
     public const int DefaultPort = 9030;
     public const string DefaultUserId = "root";
+
+    // Timer and CancellationTokenSource reserve uint.MaxValue milliseconds for infinity.
+    public const int MaximumTimerSeconds = (int)((uint.MaxValue - 1) / 1000);
+
     public const int DefaultConnectionTimeoutSeconds = 15;
     public const bool DefaultPooling = false;
     public const int DefaultMinimumPoolSize = 0;
@@ -293,10 +297,12 @@ internal sealed record DotRocksConnectionOptions(
         }
 
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(timeoutSeconds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(timeoutSeconds, MaximumTimerSeconds);
         ArgumentOutOfRangeException.ThrowIfNegative(minimumPoolSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumPoolSize);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumPoolSize, MaximumAllowedPoolSize);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(idleTimeoutSeconds);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(idleTimeoutSeconds, MaximumTimerSeconds);
         if (minimumPoolSize > maximumPoolSize)
         {
             throw new ArgumentOutOfRangeException(
