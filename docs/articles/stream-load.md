@@ -206,6 +206,9 @@ catch
 await txn.CommitAsync();
 ```
 
+`BeginTransactionAsync` copies the label, table mode and timeouts before its first await.
+Changing the options later leaves the active transaction and its request headers unchanged.
+
 The transaction is not disposable, and nothing rolls it back implicitly. Call
 `RollbackAsync()` on failure (as above) so the label's loads are discarded immediately
 instead of lingering until the server's idle timeout expires.

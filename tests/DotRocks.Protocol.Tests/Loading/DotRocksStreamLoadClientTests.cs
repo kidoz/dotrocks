@@ -16,6 +16,52 @@ namespace DotRocks.Protocol.Tests.Loading;
 
 public sealed class DotRocksStreamLoadClientTests
 {
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task Transaction_UsesOriginalOptionsThroughoutItsLifetime(bool commit)
+    {
+        var options = new DotRocksStreamLoadTransactionOptions
+        {
+            Label = "original",
+            PreparedTimeout = TimeSpan.FromSeconds(7),
+        };
+        using var handler = new RecordingHandler(
+            (request, _) =>
+            {
+                Assert.Equal("original", Assert.Single(request.Headers.GetValues("label")));
+                Assert.False(request.Headers.Contains("transaction_type"));
+                if (request.RequestUri!.AbsolutePath.EndsWith("/prepare", StringComparison.Ordinal))
+                {
+                    Assert.Equal("7", Assert.Single(request.Headers.GetValues("prepared_timeout")));
+                }
+                options.Label = "changed_during_request";
+                return Task.FromResult(TransactionResponse());
+            }
+        );
+        using var http = new HttpClient(handler);
+        using var client = CreateClient(http);
+        CancellationToken token = TestContext.Current.CancellationToken;
+        DotRocksStreamLoadTransaction transaction = await client
+            .BeginTransactionAsync("warehouse", "events", options, token)
+            .ConfigureAwait(true);
+        Assert.Equal("original", transaction.Label);
+        options.Label = "another";
+        options.IsMultiTable = true;
+        options.PreparedTimeout = null;
+        using var payload = new MemoryStream("1\n"u8.ToArray());
+        await transaction.LoadCsvAsync(payload, cancellationToken: token).ConfigureAwait(true);
+        await transaction.PrepareAsync(token).ConfigureAwait(true);
+        if (commit)
+        {
+            await transaction.CommitAsync(token).ConfigureAwait(true);
+        }
+        else
+        {
+            await transaction.RollbackAsync(token).ConfigureAwait(true);
+        }
+    }
+
     [Fact]
     public async Task LoadCancellation_RetainsEffectiveLabelAndCancellation()
     {

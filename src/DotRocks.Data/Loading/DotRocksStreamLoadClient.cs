@@ -156,6 +156,7 @@ public sealed class DotRocksStreamLoadClient : IDisposable
         ValidateIdentifier(tableName, nameof(tableName));
         ArgumentNullException.ThrowIfNull(options);
 
+        options = options.Snapshot();
         if (options.IsMultiTable)
         {
             await EnsureMultiTableTransactionSupportedAsync(cancellationToken)
