@@ -165,6 +165,9 @@ public sealed class FlightSqlIntegrationTests
             var optionsBuilder = new DbContextOptionsBuilder<FlightContext>();
             optionsBuilder.UseStarRocks(flight);
             await using var context = new FlightContext(optionsBuilder.Options, database);
+            Assert.True(
+                await context.Database.CanConnectAsync(cancellationToken).ConfigureAwait(true)
+            );
             Widget widget = await context
                 .Widgets.SingleAsync(item => item.Id == 1, cancellationToken)
                 .ConfigureAwait(true);

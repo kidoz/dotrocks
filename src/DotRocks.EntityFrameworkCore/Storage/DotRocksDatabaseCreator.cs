@@ -21,13 +21,18 @@ internal sealed class DotRocksDatabaseCreator(IRelationalConnection connection)
     {
         try
         {
-            bool opened = connection.Open(errorsExpected: true);
-            if (opened)
+            // Every successful relational Open increments EF's reference count, even when
+            // the underlying connection was already open.
+            connection.Open(errorsExpected: true);
+            try
+            {
+                return connection.DbConnection is not IConnectionProbe probe
+                    || probe.CanConnectAsync(CancellationToken.None).GetAwaiter().GetResult();
+            }
+            finally
             {
                 connection.Close();
             }
-
-            return true;
         }
         catch (Exception ex)
             when (IsConnectionFailure(ex) && (!existenceOnly || IsMissingDatabase(ex)))
@@ -43,15 +48,18 @@ internal sealed class DotRocksDatabaseCreator(IRelationalConnection connection)
     {
         try
         {
-            bool opened = await connection
+            await connection
                 .OpenAsync(cancellationToken, errorsExpected: true)
                 .ConfigureAwait(false);
-            if (opened)
+            try
+            {
+                return connection.DbConnection is not IConnectionProbe probe
+                    || await probe.CanConnectAsync(cancellationToken).ConfigureAwait(false);
+            }
+            finally
             {
                 await connection.CloseAsync().ConfigureAwait(false);
             }
-
-            return true;
         }
         catch (Exception ex)
             when (IsConnectionFailure(ex) && (!existenceOnly || IsMissingDatabase(ex)))

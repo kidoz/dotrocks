@@ -8,7 +8,7 @@ namespace DotRocks.FlightSql;
 /// <summary>
 /// Represents an asynchronous ADO.NET connection that executes commands over Arrow Flight SQL.
 /// </summary>
-public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
+public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable, IConnectionProbe
 {
     private readonly DotRocksFlightSqlDataSource _flightDataSource;
     private readonly bool _ownsFlightDataSource;
@@ -259,6 +259,24 @@ public sealed class DotRocksFlightSqlDbConnection : DbConnection, ICloneable
         var dbTransaction = new DotRocksFlightSqlDbTransaction(this, transaction, isolationLevel);
         AdoptActiveTransaction(dbTransaction);
         return dbTransaction;
+    }
+
+    // Check the same path as an application read, including explicitly enabled read fallback.
+    async Task<bool> IConnectionProbe.CanConnectAsync(CancellationToken cancellationToken)
+    {
+        using var command = CreateCommand();
+        command.CommandText = "SELECT 1";
+        command.Transaction = _activeTransaction;
+        try
+        {
+            return await command.ExecuteScalarAsync(cancellationToken).ConfigureAwait(false)
+                is not (null or DBNull);
+        }
+        catch (Exception exception) when (FlightSqlErrors.IsRemoteFailure(exception))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return false;
+        }
     }
 
     internal DotRocksFlightSqlDataSource FlightDataSource => _flightDataSource;
