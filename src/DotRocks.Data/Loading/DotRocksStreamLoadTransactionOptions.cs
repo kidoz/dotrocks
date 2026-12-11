@@ -32,6 +32,11 @@ public sealed class DotRocksStreamLoadTransactionOptions
     /// </summary>
     public TimeSpan? PreparedTimeout { get; set; }
 
+    // All options are strings or value types. Capture them before the first asynchronous
+    // step so the same label and table mode identify every request through completion.
+    internal DotRocksStreamLoadTransactionOptions Snapshot() =>
+        (DotRocksStreamLoadTransactionOptions)MemberwiseClone();
+
     internal string GetRequiredLabel()
     {
         if (string.IsNullOrWhiteSpace(Label))
