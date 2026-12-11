@@ -9,6 +9,20 @@ namespace DotRocks.EntityFrameworkCore.Tests;
 
 public sealed class DotRocksTypeMappingTests
 {
+    [Fact]
+    public void TemporalLiterals_RejectSubMicrosecondTicks()
+    {
+        IRelationalTypeMappingSource source = CreateMappingSource();
+        Assert.Throws<DotRocksPrecisionLossException>(() =>
+            source
+                .FindMapping(typeof(DateTime))!
+                .GenerateSqlLiteral(new DateTime(2026, 1, 2).AddTicks(1))
+        );
+        Assert.Throws<DotRocksPrecisionLossException>(() =>
+            source.FindMapping(typeof(TimeOnly))!.GenerateSqlLiteral(new TimeOnly(9))
+        );
+    }
+
     [Theory]
     [InlineData("boolean", typeof(bool))]
     [InlineData("tinyint", typeof(sbyte))]
@@ -206,7 +220,7 @@ public sealed class DotRocksTypeMappingTests
         // .NET carries seven fractional digits; StarRocks DATETIME carries six, exactly like the
         // ADO.NET parameter path binds. StarRocks has no TIMESTAMP literal at all.
         string literal = mapping.GenerateSqlLiteral(
-            new DateTime(2026, 1, 2, 3, 4, 5, 678).AddTicks(9012)
+            new DateTime(2026, 1, 2, 3, 4, 5, 678).AddTicks(9010)
         );
 
         Assert.Equal("DATETIME '2026-01-02 03:04:05.678901'", literal);

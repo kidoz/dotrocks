@@ -1,4 +1,4 @@
-using System.Globalization;
+using DotRocks.Data.Protocol.Commands;
 using Microsoft.EntityFrameworkCore.Storage;
 using DataDbType = System.Data.DbType;
 
@@ -24,9 +24,7 @@ internal sealed class DotRocksDateTimeTypeMapping : DateTimeTypeMapping
 
     protected override string GenerateNonNullSqlLiteral(object value) =>
         value is DateTime dateTime
-            ? "DATETIME '"
-                + dateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture)
-                + "'"
+            ? "DATETIME '" + SqlLiteralFormatter.FormatDateTime(dateTime, fixedScale: true) + "'"
             : throw new InvalidOperationException(
                 $"Cannot generate a DATETIME literal for value type '{value.GetType().FullName}'."
             );
