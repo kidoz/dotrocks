@@ -239,6 +239,9 @@ public sealed class DotRocksUsageAnalyzerTests
         new()
         {
             {
+                ";; Server=127.0.0.1; ; ;Password=open-sesame;;Stream Load Endpoint=http://127.0.0.1:8030"
+            },
+            {
                 "Server=127.0.0.1;User ID=root;Password=open-sesame;Stream Load Endpoint=http://127.0.0.1:8030"
             },
             {
