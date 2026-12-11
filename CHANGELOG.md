@@ -8,6 +8,8 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+## [1.8.2] - 2026-12-12
+
 ### Changed
 - SQL parameters and EF Core literals now throw `DotRocksPrecisionLossException` for
   `DateTime` and `TimeOnly` values with sub-microsecond precision. Round or truncate
@@ -851,7 +853,8 @@ version is derived from the release tag at publish time.
 - Stream Load refuses to forward credentials over a downgraded (HTTPS→HTTP) redirect.
 - NuGet vulnerability auditing and CodeQL analysis in CI.
 
-[Unreleased]: https://github.com/kidoz/dotrocks/compare/v1.8.1...HEAD
+[Unreleased]: https://github.com/kidoz/dotrocks/compare/v1.8.2...HEAD
+[1.8.2]: https://github.com/kidoz/dotrocks/compare/v1.8.1...v1.8.2
 [1.8.1]: https://github.com/kidoz/dotrocks/compare/v1.8.0...v1.8.1
 [1.8.0]: https://github.com/kidoz/dotrocks/compare/v1.7.0...v1.8.0
 [1.7.0]: https://github.com/kidoz/dotrocks/compare/v1.6.2...v1.7.0
