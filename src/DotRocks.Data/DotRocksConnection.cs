@@ -16,7 +16,13 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
 {
     private DotRocksConnectionOptions _options;
     private DotRocksConnectionPoolLease? _lease;
-    private int _discardPhysicalConnection;
+
+    [SuppressMessage(
+        "Usage",
+        "CA2213:Disposable fields should be disposed",
+        Justification = "The executing command, batch or transaction owns and disposes the reservation. Close retires its socket."
+    )]
+    private Operation? _operation;
     private DotRocksDataReader? _activeReader;
 
     [SuppressMessage(
@@ -142,55 +148,44 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
         return Task.CompletedTask;
     }
 
-    internal void Abort()
+    internal void Abort() => CloseCore(reusable: false);
+
+    private void CloseCore(
+        bool reusable,
+        Operation? operation = null,
+        DotRocksDataReader? reader = null,
+        DotRocksTransaction? transaction = null
+    )
     {
-        // Publish the discard before taking the lease so a concurrent clean close, if it wins the
-        // lease, still drops the socket instead of returning it to the pool.
-        Interlocked.Exchange(ref _discardPhysicalConnection, 1);
-        _lease?.PhysicalConnection.MarkBroken();
-        CloseCore(reusable: false);
-    }
-
-    private void CloseCore(bool reusable)
-    {
-        if (_activeReader is not null)
-        {
-            _activeReader.MarkCompletedBecauseConnectionClosed();
-            _activeReader = null;
-            reusable = false;
-        }
-
-        if (_activeTransaction is not null)
-        {
-            _activeTransaction.MarkCompletedBecauseConnectionClosed();
-            _activeTransaction = null;
-            reusable = false;
-        }
-
-        // Cancel, the command timeout, and the executing thread can all enter CloseCore. Only the
-        // caller that takes the lease may return it.
         DotRocksConnectionPoolLease? lease;
+        DotRocksDataReader? activeReader;
         lock (_lifecycleGate)
         {
+            // A cancellation or failure from an earlier use must never close a newer lease.
+            if (
+                (operation is not null && operation != _operation)
+                || (reader is not null && reader != _activeReader)
+                || (transaction is not null && transaction != _activeTransaction)
+            )
+            {
+                return;
+            }
+
             lease = _lease;
+            activeReader = _activeReader;
+            reusable &= _operation is null && activeReader is null && _activeTransaction is null;
+            _activeTransaction?.MarkCompletedBecauseConnectionClosed();
+            _activeTransaction = null;
+            _activeReader = null;
+            _operation = null;
             _lease = null;
             _serverVersion = string.Empty;
             _state = ConnectionState.Closed;
             _openAttempt++;
         }
 
-        if (lease is null)
-        {
-            return;
-        }
-
-        if (Volatile.Read(ref _discardPhysicalConnection) != 0)
-        {
-            lease.PhysicalConnection.MarkBroken();
-            reusable = false;
-        }
-
-        lease.Return(reusable);
+        activeReader?.MarkCompletedBecauseConnectionClosed();
+        lease?.Return(reusable);
     }
 
     /// <inheritdoc />
@@ -212,9 +207,26 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             attempt = ++_openAttempt;
         }
 
-        // Discard belongs to the previous lease. An aborted command must not poison every
-        // subsequent open/close cycle on this logical connection.
-        Interlocked.Exchange(ref _discardPhysicalConnection, 0);
+        try
+        {
+            await OpenCoreAsync(attempt, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // Include timer and diagnostic setup failures in the lifecycle recovery.
+            lock (_lifecycleGate)
+            {
+                if (_openAttempt == attempt && _state == ConnectionState.Connecting)
+                {
+                    _state = ConnectionState.Closed;
+                }
+            }
+            throw;
+        }
+    }
+
+    private async Task OpenCoreAsync(int attempt, CancellationToken cancellationToken)
+    {
         using var timeout = new CancellationTokenSource(_options.ConnectionTimeout);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
             cancellationToken,
@@ -252,7 +264,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             if (!published)
             {
                 // The lease arrived after Close had nothing to return, so it goes straight back.
-                ReturnUnusedLease(lease);
+                lease.Return(reusable: true);
                 RecordConnectionOpenDuration(startTimestamp, "success");
                 activity?.SetStatus(ActivityStatusCode.Ok);
                 return;
@@ -296,7 +308,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
 
             if (unused is not null)
             {
-                ReturnUnusedLease(unused);
+                unused.Return(reusable: false);
             }
 
             if (timedOut && ex is OperationCanceledException)
@@ -316,18 +328,6 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
 
             throw;
         }
-    }
-
-    // Returns a lease that no command has used, such as the one of an open that a close
-    // superseded. An aborted open still drops its physical connection.
-    private void ReturnUnusedLease(DotRocksConnectionPoolLease lease)
-    {
-        if (Volatile.Read(ref _discardPhysicalConnection) != 0)
-        {
-            lease.PhysicalConnection.MarkBroken();
-        }
-
-        lease.Return(reusable: true);
     }
 
     private static void RecordConnectionOpenDuration(long startTimestamp, string outcome) =>
@@ -377,22 +377,23 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
     )
     {
         ValidateTransactionIsolationLevel(isolationLevel);
-        if (State != ConnectionState.Open || _lease is null)
+        DotRocksTransaction transaction;
+        lock (_lifecycleGate)
         {
-            throw new InvalidOperationException("The connection is not open.");
+            if (_state != ConnectionState.Open || _lease is null)
+            {
+                throw new InvalidOperationException("The connection is not open.");
+            }
+            if (_activeTransaction is not null)
+            {
+                throw new InvalidOperationException(
+                    "The DotRocks connection already has an active transaction."
+                );
+            }
+            // Track START before dispatch so Close retires a session awaiting its reply.
+            transaction = new DotRocksTransaction(this, isolationLevel);
+            _activeTransaction = transaction;
         }
-
-        if (_activeTransaction is not null)
-        {
-            throw new InvalidOperationException(
-                "The DotRocks connection already has an active transaction."
-            );
-        }
-
-        var transaction = new DotRocksTransaction(this, isolationLevel);
-        // Track START before dispatch so a concurrent close cannot return a lease with a
-        // transaction whose successful response has not yet resumed this method.
-        _activeTransaction = transaction;
         try
         {
             await ExecuteTransactionCommandAsync(
@@ -441,129 +442,69 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
     /// <inheritdoc />
     protected override DbBatch CreateDbBatch() => new DotRocksBatch(this);
 
-    internal ValueTask<QueryResult> ExecuteQueryAsync(
-        string commandText,
-        CancellationToken cancellationToken
-    ) =>
-        ExecuteOnPhysicalAsync(physical =>
-            physical.ExecuteQueryAsync(commandText, cancellationToken)
-        );
-
-    internal QueryResult ExecuteQuery(string commandText) =>
-        ExecuteOnPhysical(physical => physical.ExecuteQuery(commandText));
-
-    internal ValueTask<StreamingQueryResult> ExecutePreparedStreamingQueryAsync(
-        string commandText,
-        IReadOnlyList<object?> parameterValues,
-        CancellationToken cancellationToken
-    ) =>
-        ExecuteOnPhysicalAsync(async physical =>
-        {
-            // Reuse a cached server-prepared statement for this connection when possible; the
-            // statement stays open and session-scoped, so it is not closed after each execution.
-            StatementPrepareResult prepared = await physical
-                .PrepareCachedAsync(commandText, cancellationToken)
-                .ConfigureAwait(false);
-
-            if (prepared.ParameterCount != parameterValues.Count)
-            {
-                throw new DotRocksException(
-                    $"The prepared statement expects {prepared.ParameterCount} parameter(s) but {parameterValues.Count} were supplied."
-                );
-            }
-
-            return await physical
-                .ExecutePreparedStreamingAsync(
-                    prepared.StatementId,
-                    parameterValues,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
-        });
-
-    internal StreamingQueryResult ExecutePreparedStreamingQuery(
-        string commandText,
-        IReadOnlyList<object?> parameterValues
-    ) =>
-        ExecuteOnPhysical(physical =>
-        {
-            StatementPrepareResult prepared = physical.PrepareCached(commandText);
-            if (prepared.ParameterCount != parameterValues.Count)
-            {
-                throw new DotRocksException(
-                    $"The prepared statement expects {prepared.ParameterCount} parameter(s) but {parameterValues.Count} were supplied."
-                );
-            }
-
-            return physical.ExecutePreparedStreaming(prepared.StatementId, parameterValues);
-        });
-
-    internal ValueTask<StreamingQueryResult> ExecuteStreamingQueryAsync(
-        string commandText,
-        CancellationToken cancellationToken
-    ) =>
-        ExecuteOnPhysicalAsync(physical =>
-            physical.ExecuteQueryStreamingAsync(commandText, cancellationToken)
-        );
-
-    internal StreamingQueryResult ExecuteStreamingQuery(string commandText) =>
-        ExecuteOnPhysical(physical => physical.ExecuteQueryStreaming(commandText));
-
-    // Shared guard/failure skeleton for executing one operation against the leased physical
-    // connection: the connection must be open with no active reader, and failures close the
-    // logical connection only when the protocol state is broken.
-    private async ValueTask<T> ExecuteOnPhysicalAsync<T>(
-        Func<DotRocksPhysicalConnection, ValueTask<T>> operation
-    )
+    // Reserve the wire before the first write. A streaming command publishes its reader
+    // before releasing this reservation, so Close cannot observe a gap between the two.
+    internal Operation BeginOperation(DotRocksTransaction? transaction)
     {
-        DotRocksConnectionPoolLease? lease = _lease;
-        if (State != ConnectionState.Open || lease is null)
+        lock (_lifecycleGate)
         {
-            throw new InvalidOperationException("The connection is not open.");
-        }
-
-        ValidateNoActiveReader();
-
-        try
-        {
-            return await operation(lease.PhysicalConnection).ConfigureAwait(false);
-        }
-        catch
-        {
-            // Close only when the protocol state is broken (I/O failure, malformed packet,
-            // cancellation mid-command). A plain server error leaves the connection at a clean
-            // packet boundary and must not close it, even when pool policy (session dirtiness,
-            // lifetime) would decline to reuse the physical connection later.
-            if (lease.PhysicalConnection.IsBroken)
+            if (_state != ConnectionState.Open || _lease is null)
             {
-                CloseCore(reusable: false);
+                throw new InvalidOperationException("The connection is not open.");
             }
-
-            throw;
+            ValidateCommandTransaction(transaction);
+            ValidateNoActiveReader();
+            if (_operation is not null)
+            {
+                throw new InvalidOperationException(
+                    "The DotRocks connection already has an active operation."
+                );
+            }
+            return _operation = new Operation(this, _lease.PhysicalConnection);
         }
     }
 
-    private T ExecuteOnPhysical<T>(Func<DotRocksPhysicalConnection, T> operation)
+    internal sealed class Operation(DotRocksConnection owner, DotRocksPhysicalConnection physical)
+        : IDisposable
     {
-        DotRocksConnectionPoolLease? lease = _lease;
-        if (State != ConnectionState.Open || lease is null)
-        {
-            throw new InvalidOperationException("The connection is not open.");
-        }
+        internal DotRocksPhysicalConnection Physical => physical;
 
-        ValidateNoActiveReader();
-        try
+        internal void Abort() => owner.CloseCore(reusable: false, operation: this);
+
+        internal void PublishReader(DotRocksDataReader reader, ActiveOperationScope scope)
         {
-            return operation(lease.PhysicalConnection);
-        }
-        catch
-        {
-            if (lease.PhysicalConnection.IsBroken)
+            // Install cancellation before publication. A concurrent Close must either
+            // find a fully initialized reader or leave cleanup to this operation.
+            reader.AttachOperationScope(scope);
+            lock (owner._lifecycleGate)
             {
-                CloseCore(reusable: false);
+                if (owner._operation == this && !scope.Token.IsCancellationRequested)
+                {
+                    owner.SetActiveReader(reader);
+                    return;
+                }
             }
 
-            throw;
+            reader.MarkCompletedBecauseConnectionClosed();
+            Abort();
+            scope.Token.ThrowIfCancellationRequested();
+            throw new DotRocksException("The connection closed during command execution.");
+        }
+
+        public void Dispose()
+        {
+            if (physical.IsBroken)
+            {
+                Abort();
+                return;
+            }
+            lock (owner._lifecycleGate)
+            {
+                if (owner._operation == this)
+                {
+                    owner._operation = null;
+                }
+            }
         }
     }
 
@@ -576,15 +517,17 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
 
     internal void CompleteActiveReader(DotRocksDataReader reader, bool reusable)
     {
-        if (!ReferenceEquals(_activeReader, reader))
-        {
-            return;
-        }
-
-        _activeReader = null;
         if (!reusable)
         {
-            Abort();
+            CloseCore(reusable: false, reader: reader);
+            return;
+        }
+        lock (_lifecycleGate)
+        {
+            if (_activeReader == reader)
+            {
+                _activeReader = null;
+            }
         }
     }
 
@@ -602,30 +545,25 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             );
         }
 
-        _ = await ExecuteOnPhysicalAsync(physical =>
-                physical.ExecuteTransactionControlAsync(command, cancellationToken)
-            )
+        using var operation = BeginOperation(transaction);
+        _ = await operation
+            .Physical.ExecuteTransactionControlAsync(command, cancellationToken)
             .ConfigureAwait(false);
     }
 
     internal void ClearActiveTransaction(DotRocksTransaction transaction)
     {
-        if (ReferenceEquals(_activeTransaction, transaction))
+        lock (_lifecycleGate)
         {
-            _activeTransaction = null;
+            if (_activeTransaction == transaction)
+            {
+                _activeTransaction = null;
+            }
         }
     }
 
-    internal void AbortTransaction(DotRocksTransaction transaction)
-    {
-        if (!ReferenceEquals(_activeTransaction, transaction))
-        {
-            return;
-        }
-
-        _activeTransaction = null;
-        Abort();
-    }
+    internal void AbortTransaction(DotRocksTransaction transaction) =>
+        CloseCore(reusable: false, transaction: transaction);
 
     internal void RollbackTransactionForDispose(DotRocksTransaction transaction) =>
         RollbackTransactionForDisposeAsync(transaction)
@@ -644,11 +582,11 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
         if (State != ConnectionState.Open || _lease is null)
         {
             // The physical connection is already gone; just detach the transaction.
-            _activeTransaction = null;
+            ClearActiveTransaction(transaction);
             return;
         }
 
-        if (_activeReader is { HasPendingResult: true })
+        if (_operation is not null || _activeReader is { HasPendingResult: true })
         {
             // A rollback cannot be sent while a result is still streaming. Dispose must not throw,
             // and the session must not outlive its open transaction, so the connection is retired:
@@ -665,7 +603,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
                     CancellationToken.None
                 )
                 .ConfigureAwait(false);
-            _activeTransaction = null;
+            ClearActiveTransaction(transaction);
         }
         catch (DotRocksException)
         {
@@ -673,8 +611,9 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             // connection rather than returning a connection with an undefined transaction state.
             AbortTransaction(transaction);
         }
-        catch (ObjectDisposedException)
+        catch (InvalidOperationException)
         {
+            // A concurrent close or command prevented rollback.
             AbortTransaction(transaction);
         }
     }

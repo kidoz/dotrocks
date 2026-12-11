@@ -35,8 +35,8 @@ internal sealed class ActiveOperationGate
     }
 
     /// <summary>
-    /// Cancels the in-flight operation, if any. Returns true when an operation was active so the
-    /// caller can also abort its connection.
+    /// Cancels the in-flight operation, if any. The operation owns its I/O token and any
+    /// socket abort callback so cancellation cannot affect a later use of the connection.
     /// </summary>
     public bool TryCancelActiveOperation()
     {

@@ -2,6 +2,7 @@ using System.Diagnostics.CodeAnalysis;
 using System.Net.Sockets;
 using DotRocks.Data;
 using DotRocks.Data.Pooling;
+using DotRocks.Data.Protocol.Framing;
 using DotRocks.Protocol.Tests.TestInfrastructure;
 using Xunit;
 
@@ -9,6 +10,95 @@ namespace DotRocks.Protocol.Tests.Pooling;
 
 public sealed class DotRocksConnectionCloseRaceTests
 {
+    [Fact]
+    public async Task StaleOperation_CannotAbortOrReleaseTheNextLease()
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var server = FakeStarRocksServer.Start(
+            HoldConnectionOpenAsync,
+            HoldConnectionOpenAsync
+        );
+        using var connection = new DotRocksConnection(server.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var original = connection.BeginOperation(null);
+        await connection.CloseAsync().ConfigureAwait(true);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var current = connection.BeginOperation(null);
+        original.Abort();
+        original.Dispose();
+        Assert.Equal(System.Data.ConnectionState.Open, connection.State);
+        Assert.False(current.Physical.IsBroken);
+        Assert.Throws<InvalidOperationException>(() => connection.BeginOperation(null));
+    }
+
+    [Theory]
+    [InlineData("async")]
+    [InlineData("sync")]
+    [InlineData("prepare")]
+    [InlineData("batch")]
+    public async Task CloseDuringDispatch_RetiresBusySocket(string mode)
+    {
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = FakeStarRocksServer.Start(
+            async stream =>
+            {
+                await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+                var packets = new PacketReader(stream);
+                _ = await packets.ReadPayloadAsync(token).ConfigureAwait(true);
+                received.SetResult();
+                await release.Task.WaitAsync(token).ConfigureAwait(true);
+            },
+            HoldConnectionOpenAsync
+        );
+        string cs = server.ConnectionString + ";Pooling=true;Maximum Pool Size=1";
+        DotRocksConnectionOptions options = DotRocksConnectionOptions.Parse(cs);
+        using var connection = new DotRocksConnection(cs);
+        try
+        {
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT 1";
+            if (mode == "prepare")
+            {
+                command.ParameterMode = DotRocksParameterMode.ServerPrepared;
+            }
+            using var batch = connection.CreateBatch();
+            batch.BatchCommands.Add(new DotRocksBatchCommand { CommandText = "SELECT 1" });
+            Task pending = mode switch
+            {
+                "sync" => Task.Run(command.ExecuteScalar, token),
+                "batch" => batch.ExecuteNonQueryAsync(token),
+                _ => command.ExecuteScalarAsync(token),
+            };
+            await received.Task.WaitAsync(TimeSpan.FromSeconds(5), token).ConfigureAwait(true);
+            using var other = connection.CreateCommand();
+            other.CommandText = "SELECT 2";
+            await Assert
+                .ThrowsAsync<InvalidOperationException>(() =>
+                    other.ExecuteScalarAsync(token).WaitAsync(TimeSpan.FromSeconds(2), token)
+                )
+                .ConfigureAwait(true);
+            await connection.CloseAsync().ConfigureAwait(true);
+            Assert.Equal(0, DotRocksConnectionPool.GetPool(options).IdleCount);
+            release.TrySetResult();
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            await Assert
+                .ThrowsAnyAsync<DotRocksException>(() =>
+                    pending.WaitAsync(TimeSpan.FromSeconds(5), token)
+                )
+                .ConfigureAwait(true);
+            Assert.Equal(System.Data.ConnectionState.Open, connection.State);
+            Assert.Equal(2, server.ConnectionCount);
+        }
+        finally
+        {
+            release.TrySetResult();
+            DotRocksConnectionPool.Clear(options);
+        }
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

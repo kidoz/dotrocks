@@ -147,10 +147,7 @@ public sealed class DotRocksCommand : DbCommand
     /// <inheritdoc />
     public override void Cancel()
     {
-        if (_activeOperationGate.TryCancelActiveOperation())
-        {
-            _connection?.Abort();
-        }
+        _activeOperationGate.TryCancelActiveOperation();
     }
 
     /// <inheritdoc />
@@ -256,10 +253,6 @@ public sealed class DotRocksCommand : DbCommand
             CancellationToken.None
         );
         bool readerOwnsScope = false;
-        using CancellationTokenRegistration cancellationRegistration = scope.Token.Register(
-            static state => ((DotRocksConnection)state!).Abort(),
-            _connection
-        );
         using Activity? activity = DotRocksTelemetry.ActivitySource.StartActivity(
             "dotrocks.command.execute",
             ActivityKind.Client
@@ -271,20 +264,19 @@ public sealed class DotRocksCommand : DbCommand
         string? statusCode = null;
         try
         {
-            StreamingQueryResult result = serverPrepared
-                ? _connection.ExecutePreparedStreamingQuery(
-                    commandText,
-                    ExtractServerPreparedValues()
-                )
-                : _connection.ExecuteStreamingQuery(commandText);
+            object?[]? preparedValues = serverPrepared ? ExtractServerPreparedValues() : null;
+            using var operation = _connection.BeginOperation((DotRocksTransaction?)_transaction);
+            using CancellationTokenRegistration cancellationRegistration = scope.Token.Register(
+                static state => ((DotRocksConnection.Operation)state!).Abort(),
+                operation
+            );
+            StreamingQueryResult result = preparedValues is not null
+                ? operation.Physical.ExecuteCached(commandText, preparedValues)
+                : operation.Physical.ExecuteQueryStreaming(commandText);
             var reader = new DotRocksDataReader(result, _connection, behavior);
             if (result.HasResultSet)
             {
-                _connection.SetActiveReader(reader);
-
-                // Hand the cancellation scope to the reader so CommandTimeout and Cancel() keep
-                // applying while rows are read; the reader disposes it when it closes.
-                reader.AttachOperationScope(scope);
+                operation.PublishReader(reader, scope);
                 readerOwnsScope = true;
             }
 
@@ -294,13 +286,11 @@ public sealed class DotRocksCommand : DbCommand
         catch (Exception ex) when (scope.IsTimeout)
         {
             errorType = DotRocksTelemetryTags.ErrorTimeout;
-            _connection.Close();
             throw CreateCommandTimeoutException(ex);
         }
         catch (Exception ex) when (scope.IsCanceledByCancelMethod)
         {
             errorType = DotRocksTelemetryTags.ErrorCanceled;
-            _connection.Close();
             throw new OperationCanceledException(
                 "The DotRocks command was canceled.",
                 ex,
@@ -378,21 +368,19 @@ public sealed class DotRocksCommand : DbCommand
         string? statusCode = null;
         try
         {
+            object?[]? preparedValues = serverPrepared ? ExtractServerPreparedValues() : null;
+            using var operation = _connection.BeginOperation((DotRocksTransaction?)_transaction);
             StreamingQueryResult result;
-            if (serverPrepared)
+            if (preparedValues is not null)
             {
-                result = await _connection
-                    .ExecutePreparedStreamingQueryAsync(
-                        commandText,
-                        ExtractServerPreparedValues(),
-                        scope.Token
-                    )
+                result = await operation
+                    .Physical.ExecuteCachedAsync(commandText, preparedValues, scope.Token)
                     .ConfigureAwait(false);
             }
             else
             {
-                result = await _connection
-                    .ExecuteStreamingQueryAsync(commandText, scope.Token)
+                result = await operation
+                    .Physical.ExecuteQueryStreamingAsync(commandText, scope.Token)
                     .ConfigureAwait(false);
             }
 
@@ -400,11 +388,7 @@ public sealed class DotRocksCommand : DbCommand
 
             if (result.HasResultSet)
             {
-                _connection.SetActiveReader(reader);
-
-                // Hand the cancellation scope to the reader so CommandTimeout and Cancel() keep
-                // applying while rows are read; the reader disposes it when it closes.
-                reader.AttachOperationScope(scope);
+                operation.PublishReader(reader, scope);
                 readerOwnsScope = true;
             }
 
@@ -414,19 +398,16 @@ public sealed class DotRocksCommand : DbCommand
         catch (OperationCanceledException ex) when (scope.IsTimeout)
         {
             errorType = DotRocksTelemetryTags.ErrorTimeout;
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw CreateCommandTimeoutException(ex);
         }
         catch (DotRocksException ex) when (scope.IsTimeout)
         {
             errorType = DotRocksTelemetryTags.ErrorTimeout;
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw CreateCommandTimeoutException(ex);
         }
         catch (OperationCanceledException ex) when (scope.IsCanceledByCancelMethod)
         {
             errorType = DotRocksTelemetryTags.ErrorCanceled;
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw new OperationCanceledException(
                 "The DotRocks command was canceled.",
                 ex,
@@ -436,7 +417,6 @@ public sealed class DotRocksCommand : DbCommand
         catch (DotRocksException ex) when (scope.IsCanceledByCancelMethod)
         {
             errorType = DotRocksTelemetryTags.ErrorCanceled;
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw new OperationCanceledException(
                 "The DotRocks command was canceled.",
                 ex,
@@ -446,7 +426,6 @@ public sealed class DotRocksCommand : DbCommand
         catch (OperationCanceledException)
         {
             errorType = DotRocksTelemetryTags.ErrorCanceled;
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw;
         }
         catch (DotRocksException ex)

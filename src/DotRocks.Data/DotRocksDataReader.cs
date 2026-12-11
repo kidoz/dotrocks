@@ -859,11 +859,13 @@ public sealed class DotRocksDataReader
         if (_connection is not null)
         {
             _operationAbortRegistration = scope.Token.Register(
-                static state => ((DotRocksConnection)state!).Abort(),
-                _connection
+                static state => ((DotRocksDataReader)state!).AbortRead(),
+                this
             );
         }
     }
+
+    private void AbortRead() => _connection?.CompleteActiveReader(this, reusable: false);
 
     private void ReleaseOperationScope()
     {
@@ -976,8 +978,8 @@ public sealed class DotRocksDataReader
         // has no timeout; the existing command budget may expire sooner.
         using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
         using CancellationTokenRegistration abort = drainTimeout.Token.UnsafeRegister(
-            static state => ((DotRocksConnection?)state)?.Abort(),
-            _connection
+            static state => ((DotRocksDataReader)state!).AbortRead(),
+            this
         );
         _operationScope?.ResumeTimeout();
         try
