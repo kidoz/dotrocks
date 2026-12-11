@@ -8,6 +8,23 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+### Changed
+- SQL parameters and EF Core literals now throw `DotRocksPrecisionLossException` for
+  `DateTime` and `TimeOnly` values with sub-microsecond precision. Round or truncate
+  explicitly before binding, including when using `DateTime.UtcNow`.
+- Connection and idle timeouts must be between 1 and 4,294,967 seconds.
+
+### Fixed
+- Keep the physical connection reserved through command execution and reader handoff.
+  Closing during execution retires the socket. Late cancellations cannot close a new lease.
+- Preserve subtraction before negative SQL parameters and handle CR, LF and CRLF
+  consistently in SQL line comments.
+- Snapshot Stream Load transaction options at begin so later changes cannot redirect operations.
+- Balance EF Core connection opens during connectivity checks and migration history writes.
+  Flight SQL connectivity checks now execute a read, including any configured read fallback.
+- Continue connection-string security analysis after empty or whitespace-only entries.
+- Restore the closed state when connection setup fails.
+
 ## [1.8.1] - 2026-12-11
 
 ### Fixed
