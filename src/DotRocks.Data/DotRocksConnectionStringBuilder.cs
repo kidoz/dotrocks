@@ -133,6 +133,10 @@ public sealed class DotRocksConnectionStringBuilder
         set
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(
+                value,
+                DotRocksConnectionOptions.MaximumTimerSeconds
+            );
             this[ConnectionTimeoutKeyword] = value;
         }
     }
@@ -191,6 +195,10 @@ public sealed class DotRocksConnectionStringBuilder
         set
         {
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(value);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(
+                value,
+                DotRocksConnectionOptions.MaximumTimerSeconds
+            );
             this[ConnectionIdleTimeoutKeyword] = value;
         }
     }

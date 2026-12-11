@@ -32,11 +32,11 @@ the canonical spaced forms (`User ID`, `Ssl Mode`).
 | `User ID` | `UserID`, `User`, `Uid`, `Username` | string | `root` | non-empty |
 | `Password` | `Pwd` | string | `""` | — |
 | `Database` | `Initial Catalog` | string | `""` | — |
-| `Connection Timeout` | `Connect Timeout`, `Timeout` | int (seconds) | `15` | > 0 |
+| `Connection Timeout` | `Connect Timeout`, `Timeout` | int (seconds) | `15` | 1–4294967 |
 | `Pooling` | — | bool | `false` | — |
 | `Minimum Pool Size` | `Min Pool Size` | int | `0` | ≥ 0 and ≤ Maximum Pool Size |
 | `Maximum Pool Size` | `Max Pool Size` | int | `100` | > 0 and ≤ 65535 |
-| `Connection Idle Timeout` | `Idle Timeout` | int (seconds) | `300` | > 0 |
+| `Connection Idle Timeout` | `Idle Timeout` | int (seconds) | `300` | 1–4294967 |
 | `Connection Lifetime` | `ConnectionLifetime`, `Lifetime` | int (seconds) | `0` (unlimited) | ≥ 0 |
 | `Connection Retries` | `ConnectionRetries`, `Connect Retry Count` | int | `0` | ≥ 0 |
 | `Connection Retry Delay` | `ConnectionRetryDelay`, `Retry Delay` | int (ms) | `200` | ≥ 0 |
