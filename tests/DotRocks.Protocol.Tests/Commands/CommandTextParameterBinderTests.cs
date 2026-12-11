@@ -9,6 +9,46 @@ namespace DotRocks.Protocol.Tests.Commands;
 public sealed class CommandTextParameterBinderTests
 {
     [Fact]
+    public void Bind_NegativeNumbersPreserveSubtraction()
+    {
+        using var command = new DotRocksCommand();
+        foreach (object number in new object[] { -2, -2L, -2m, -2f, -2d, (Int128)(-2) })
+        {
+            command.Parameters.Clear();
+            Add(command, "n", number);
+            Assert.Equal(
+                "SELECT 5- -2, 6 - -2, - -2, 7",
+                CommandTextParameterBinder.Bind("SELECT 5-@n, 6 - @n, -@n, 7", command.Parameters)
+            );
+        }
+    }
+
+    [Theory]
+    [InlineData("\r")]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void LineComment_EndsBeforeNextToken(string newline)
+    {
+        using var command = new DotRocksCommand();
+        Add(command, "p", 7);
+        string prefix = "-- note" + newline;
+        Assert.Equal(
+            prefix + "SELECT 7",
+            CommandTextParameterBinder.Bind(prefix + "SELECT @p", command.Parameters)
+        );
+        Assert.True(SqlStatementClassifier.IsSessionMutating(prefix + "SET query_timeout=10"));
+        Assert.True(
+            CommandTextParameterBinder.ContainsStatementSeparator(
+                "SELECT 1; " + prefix + "SELECT 2"
+            )
+        );
+        Assert.Equal(
+            2,
+            CommandTextParameterBinder.SplitStatements("SELECT 1 " + prefix + "; SELECT 2").Count
+        );
+    }
+
+    [Fact]
     public void Bind_ReplacesNamedParameters()
     {
         using var command = new DotRocksCommand { CommandText = "SELECT @id, @name" };

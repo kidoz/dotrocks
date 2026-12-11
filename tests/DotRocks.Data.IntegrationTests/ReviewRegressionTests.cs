@@ -8,6 +8,28 @@ namespace DotRocks.Data.IntegrationTests;
 public sealed class ReviewRegressionTests
 {
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NegativeOperand_PreservesArithmeticAndFollowingProjection(bool prepare)
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT 5-@n, 8-@n";
+        command.Parameters.Add(new DotRocksParameter { ParameterName = "n", Value = -2 });
+        if (prepare)
+        {
+            await command.PrepareAsync(token).ConfigureAwait(true);
+        }
+        using DbDataReader reader = await command.ExecuteReaderAsync(token).ConfigureAwait(true);
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        Assert.Equal(7, reader.GetInt32(0));
+        Assert.Equal(10, reader.GetInt32(1));
+    }
+
+    [Theory]
     [InlineData(DotRocksParameterMode.Auto)]
     [InlineData(DotRocksParameterMode.ServerPrepared)]
     [SuppressMessage(

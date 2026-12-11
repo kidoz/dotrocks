@@ -106,10 +106,7 @@ internal static class SqlStatementClassifier
             // Line comment: "-- ..." runs to the end of the line.
             if (current == '-' && index + 1 < sql.Length && sql[index + 1] == '-')
             {
-                while (index < sql.Length && sql[index] != '\n')
-                {
-                    index++;
-                }
+                CommandTextParameterBinder.SkipLineComment(sql, ref index);
 
                 continue;
             }

@@ -208,7 +208,13 @@ internal static class CommandTextParameterBinder
                 );
             }
 
-            builder.Append(SqlLiteralFormatter.Format(parameter.Value));
+            // A subtraction followed by a negative literal must not form a line comment.
+            string literal = SqlLiteralFormatter.Format(parameter.Value);
+            if (literal[0] == '-' && builder.Length > 0 && builder[^1] == '-')
+            {
+                builder.Append(' ');
+            }
+            builder.Append(literal);
         }
 
         foreach (string providedName in parameterMap.Keys)
@@ -538,11 +544,11 @@ internal static class CommandTextParameterBinder
         }
     }
 
-    private static void SkipLineComment(ReadOnlySpan<char> text, ref int index)
+    internal static void SkipLineComment(ReadOnlySpan<char> text, ref int index)
     {
         while (++index < text.Length)
         {
-            if (text[index] == '\n')
+            if (text[index] is '\r' or '\n')
             {
                 break;
             }
