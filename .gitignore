@@ -23,3 +23,13 @@ coverage*.xml
 
 # OS
 .DS_Store
+
+/.agents/
+/.claude/
+/.codex/
+/.zcode/
+AGENTS.md
+CLAUDE.md
+.mcp.json
+/ai-agents-standards-v*/
+/.ai-standard-install.json
