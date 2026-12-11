@@ -20,6 +20,24 @@ namespace DotRocks.Protocol.Tests.Loading;
 public sealed class DotRocksConnectionCancellationTests
 {
     [Fact]
+    public async Task OpenAsync_TimerSetupFailure_ReleasesTheOpenAttempt()
+    {
+        // Bypass public parsing to test recovery if setup itself fails before network I/O.
+        var options = DotRocksConnectionOptions.Default with
+        {
+            ConnectionTimeout = TimeSpan.FromDays(60),
+        };
+        using var connection = new DotRocksConnection(options);
+        await Assert
+            .ThrowsAsync<ArgumentOutOfRangeException>(() =>
+                connection.OpenAsync(TestContext.Current.CancellationToken)
+            )
+            .ConfigureAwait(true);
+        Assert.Equal(ConnectionState.Closed, connection.State);
+        connection.ConnectionString = "Server=localhost;Connection Timeout=5";
+    }
+
+    [Fact]
     public async Task Batch_ExecutesCommandsSequentiallyWithBoundParameters()
     {
         CancellationToken ct = TestContext.Current.CancellationToken;

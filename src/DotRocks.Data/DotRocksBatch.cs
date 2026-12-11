@@ -102,10 +102,7 @@ public sealed class DotRocksBatch : DbBatch
     /// <inheritdoc />
     public override void Cancel()
     {
-        if (_activeOperationGate.TryCancelActiveOperation())
-        {
-            _connection?.Abort();
-        }
+        _activeOperationGate.TryCancelActiveOperation();
     }
 
     /// <inheritdoc />
@@ -200,6 +197,7 @@ public sealed class DotRocksBatch : DbBatch
         );
         try
         {
+            using var operation = _connection.BeginOperation(_transaction);
             var results = new List<QueryResult>(_batchCommands.Count);
             foreach (DbBatchCommand command in _batchCommands)
             {
@@ -213,8 +211,8 @@ public sealed class DotRocksBatch : DbBatch
                     batchCommand.CommandText,
                     batchCommand.DotRocksParameters
                 );
-                QueryResult result = await _connection
-                    .ExecuteQueryAsync(commandText, scope.Token)
+                QueryResult result = await operation
+                    .Physical.ExecuteQueryAsync(commandText, scope.Token)
                     .ConfigureAwait(false);
                 batchCommand.SetRecordsAffected(result.RecordsAffected);
                 results.Add(result);
@@ -224,7 +222,6 @@ public sealed class DotRocksBatch : DbBatch
         }
         catch (Exception ex) when (scope.IsTimeout)
         {
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw DotRocksCommand.CreateCommandTimeoutException(ex);
         }
         catch (Exception ex)
@@ -232,7 +229,6 @@ public sealed class DotRocksBatch : DbBatch
                 && scope.IsCanceledByCancelMethod
             )
         {
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw new OperationCanceledException(
                 "The DotRocks batch was canceled.",
                 ex,
@@ -241,17 +237,11 @@ public sealed class DotRocksBatch : DbBatch
         }
         catch (DotRocksException ex) when (scope.IsCanceledByExternalToken)
         {
-            await _connection.CloseAsync().ConfigureAwait(false);
             throw new OperationCanceledException(
                 "The DotRocks batch was canceled.",
                 ex,
                 scope.ExternalToken
             );
-        }
-        catch (OperationCanceledException)
-        {
-            await _connection.CloseAsync().ConfigureAwait(false);
-            throw;
         }
     }
 }

@@ -108,13 +108,15 @@ public sealed class DotRocksCommandTests
         bool prepare
     )
     {
-        string? received = null;
+        var received = new TaskCompletionSource<string>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
         using var server = FakeStarRocksServer.Start(async stream =>
         {
             await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
-            received = await FakeStarRocksServer
-                .ReadCommandAndReplyOkAsync(stream)
-                .ConfigureAwait(true);
+            received.SetResult(
+                await FakeStarRocksServer.ReadCommandAndReplyOkAsync(stream).ConfigureAwait(true)
+            );
         });
         using var connection = new DotRocksConnection(server.ConnectionString);
         await connection.OpenAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
@@ -131,7 +133,12 @@ public sealed class DotRocksCommandTests
 
         // Prepare() must not change what the command means: with no parameter added, "@tenant"
         // is a StarRocks session variable on both paths.
-        Assert.Equal("SET @tenant = 7", received);
+        Assert.Equal(
+            "SET @tenant = 7",
+            await received
+                .Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)
+                .ConfigureAwait(true)
+        );
     }
 
     [Fact]
@@ -142,17 +149,19 @@ public sealed class DotRocksCommandTests
     )]
     public async Task ParameterAddedAfterAPrepareWithoutParameters_BindsLikeAnUnpreparedCommand()
     {
-        string? receivedFromPrepared = null;
-        string? receivedFromUnprepared = null;
+        var received = new TaskCompletionSource<(string Prepared, string Unprepared)>(
+            TaskCreationOptions.RunContinuationsAsynchronously
+        );
         using var server = FakeStarRocksServer.Start(async stream =>
         {
             await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
-            receivedFromPrepared = await FakeStarRocksServer
+            string receivedFromPrepared = await FakeStarRocksServer
                 .ReadCommandAndReplyOkAsync(stream)
                 .ConfigureAwait(true);
-            receivedFromUnprepared = await FakeStarRocksServer
+            string receivedFromUnprepared = await FakeStarRocksServer
                 .ReadCommandAndReplyOkAsync(stream)
                 .ConfigureAwait(true);
+            received.SetResult((receivedFromPrepared, receivedFromUnprepared));
         });
         using var connection = new DotRocksConnection(server.ConnectionString);
         await connection.OpenAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
@@ -176,8 +185,11 @@ public sealed class DotRocksCommandTests
                 .ConfigureAwait(true);
         }
 
-        Assert.Equal("SELECT 1", receivedFromPrepared);
-        Assert.Equal(receivedFromUnprepared, receivedFromPrepared);
+        var commands = await received
+            .Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken)
+            .ConfigureAwait(true);
+        Assert.Equal("SELECT 1", commands.Prepared);
+        Assert.Equal(commands.Unprepared, commands.Prepared);
     }
 
     [Fact]

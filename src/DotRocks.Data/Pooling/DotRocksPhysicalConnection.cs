@@ -834,6 +834,36 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
         );
     }
 
+    internal async ValueTask<StreamingQueryResult> ExecuteCachedAsync(
+        string commandText,
+        IReadOnlyList<object?> values,
+        CancellationToken cancellationToken
+    )
+    {
+        StatementPrepareResult prepared = await PrepareCachedAsync(commandText, cancellationToken)
+            .ConfigureAwait(false);
+        ValidateParameterCount(prepared, values.Count);
+        return await ExecutePreparedStreamingAsync(prepared.StatementId, values, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    internal StreamingQueryResult ExecuteCached(string commandText, IReadOnlyList<object?> values)
+    {
+        StatementPrepareResult prepared = PrepareCached(commandText);
+        ValidateParameterCount(prepared, values.Count);
+        return ExecutePreparedStreaming(prepared.StatementId, values);
+    }
+
+    private static void ValidateParameterCount(StatementPrepareResult prepared, int count)
+    {
+        if (prepared.ParameterCount != count)
+        {
+            throw new DotRocksException(
+                $"The prepared statement expects {prepared.ParameterCount} parameter(s) but {count} were supplied."
+            );
+        }
+    }
+
     public void MarkBroken() => _isBroken = true;
 
     /// <summary>
@@ -942,10 +972,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
 
         _isDisposed = true;
 
-        // The session ends when the socket closes, so the server drops every prepared statement;
-        // release the cache without sending per-statement COM_STMT_CLOSE packets.
-        _preparedStatements.Clear();
-        _preparedStatementOrder.Clear();
+        // Closing the socket drops all server statements. Leave the managed cache to
+        // collection with this session: a concurrent prepare may still be unwinding.
         _stream.Dispose();
         _client.Dispose();
     }
