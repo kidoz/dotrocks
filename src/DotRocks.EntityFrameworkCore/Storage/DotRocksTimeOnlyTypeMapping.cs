@@ -1,4 +1,4 @@
-using System.Globalization;
+using DotRocks.Data.Protocol.Commands;
 using Microsoft.EntityFrameworkCore.Storage;
 using DataDbType = System.Data.DbType;
 
@@ -22,7 +22,7 @@ internal sealed class DotRocksTimeOnlyTypeMapping : TimeOnlyTypeMapping
 
     protected override string GenerateNonNullSqlLiteral(object value) =>
         value is TimeOnly time
-            ? "'" + time.ToString("HH:mm:ss.ffffff", CultureInfo.InvariantCulture) + "'"
+            ? "'" + SqlLiteralFormatter.FormatTime(time, fixedScale: true) + "'"
             : throw new InvalidOperationException(
                 $"Cannot generate a TIME literal for value type '{value.GetType().FullName}'."
             );

@@ -30,20 +30,46 @@ internal static class SqlLiteralFormatter
             // lossless.
             DotRocksJson dotRocksJsonValue => FormatString(dotRocksJsonValue.RawText),
             DateTime dateTimeValue => FormatString(
-                dateTimeValue.ToString("yyyy-MM-dd HH:mm:ss.FFFFFF", CultureInfo.InvariantCulture)
+                FormatDateTime(dateTimeValue, fixedScale: false)
             ),
             DateOnly dateOnlyValue => FormatString(
                 dateOnlyValue.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
             ),
-            TimeOnly timeOnlyValue => FormatString(
-                timeOnlyValue.ToString("HH:mm:ss.FFFFFF", CultureInfo.InvariantCulture)
-            ),
+            TimeOnly timeOnlyValue => FormatString(FormatTime(timeOnlyValue, fixedScale: false)),
             Guid guidValue => FormatString(guidValue.ToString("D", CultureInfo.InvariantCulture)),
             byte[] bytes => FormatBytes(bytes),
             _ => throw new NotSupportedException(
                 $"Parameter values of type '{value.GetType().FullName}' are not supported."
             ),
         };
+
+    internal static string FormatDateTime(DateTime value, bool fixedScale)
+    {
+        EnsureMicrosecondPrecision(value.Ticks);
+        return value.ToString(
+            fixedScale ? "yyyy-MM-dd HH:mm:ss.ffffff" : "yyyy-MM-dd HH:mm:ss.FFFFFF",
+            CultureInfo.InvariantCulture
+        );
+    }
+
+    internal static string FormatTime(TimeOnly value, bool fixedScale)
+    {
+        EnsureMicrosecondPrecision(value.Ticks);
+        return value.ToString(
+            fixedScale ? "HH:mm:ss.ffffff" : "HH:mm:ss.FFFFFF",
+            CultureInfo.InvariantCulture
+        );
+    }
+
+    private static void EnsureMicrosecondPrecision(long ticks)
+    {
+        if (ticks % TimeSpan.TicksPerMicrosecond != 0)
+        {
+            throw new DotRocksPrecisionLossException(
+                "StarRocks temporal values require whole microseconds. Round or truncate the value explicitly before binding."
+            );
+        }
+    }
 
     private static string FormatSingle(float value)
     {

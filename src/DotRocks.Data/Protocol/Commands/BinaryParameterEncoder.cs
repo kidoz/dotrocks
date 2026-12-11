@@ -120,15 +120,11 @@ internal static class BinaryParameterEncoder
             case Int128 int128:
                 return VarString(int128.ToString(CultureInfo.InvariantCulture));
             case DateTime dateTime:
-                return VarString(
-                    dateTime.ToString("yyyy-MM-dd HH:mm:ss.ffffff", CultureInfo.InvariantCulture)
-                );
+                return VarString(SqlLiteralFormatter.FormatDateTime(dateTime, fixedScale: true));
             case DateOnly dateOnly:
                 return VarString(dateOnly.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
             case TimeOnly timeOnly:
-                return VarString(
-                    timeOnly.ToString("HH:mm:ss.ffffff", CultureInfo.InvariantCulture)
-                );
+                return VarString(SqlLiteralFormatter.FormatTime(timeOnly, fixedScale: true));
             case Guid guid:
                 return VarString(guid.ToString("D", CultureInfo.InvariantCulture));
             default:

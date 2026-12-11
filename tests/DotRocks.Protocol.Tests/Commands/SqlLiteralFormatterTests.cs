@@ -8,6 +8,27 @@ namespace DotRocks.Protocol.Tests.Commands;
 public sealed class SqlLiteralFormatterTests
 {
     [Theory]
+    [InlineData(1)]
+    [InlineData(9)]
+    public void TemporalValues_RejectSubMicrosecondTicks(int ticks)
+    {
+        foreach (
+            object value in new object[]
+            {
+                new DateTime(2026, 1, 1).AddTicks(ticks),
+                new TimeOnly(ticks),
+            }
+        )
+        {
+            Assert.Throws<DotRocksPrecisionLossException>(() => SqlLiteralFormatter.Format(value));
+            Assert.Throws<DotRocksPrecisionLossException>(() =>
+                BinaryParameterEncoder.BuildExecute(1, [value])
+            );
+        }
+        Assert.Equal("'00:00:00.000001'", SqlLiteralFormatter.Format(new TimeOnly(10)));
+    }
+
+    [Theory]
     [InlineData(null, "NULL")]
     [InlineData(true, "TRUE")]
     [InlineData(false, "FALSE")]

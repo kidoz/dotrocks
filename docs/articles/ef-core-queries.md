@@ -53,7 +53,9 @@ Use explicit SQL when StarRocks rounding semantics are desired.
 Constants that EF inlines into SQL (`EF.Constant(...)`, or an inline array in `Contains`) use the
 StarRocks literal forms: `DATE '…'`, `DATETIME '…'` with microsecond precision, and a plain
 quoted string for `TimeOnly`. EF's default `TIMESTAMP '…'` and `TIME '…'` forms are not StarRocks
-syntax. Parameters bind through the ADO.NET path and are unaffected.
+syntax. Both inlined literals and ADO.NET parameters throw `DotRocksPrecisionLossException`
+when a `DateTime` or `TimeOnly` value contains a fraction of a microsecond. Round or truncate
+these values explicitly before using them in a query.
 
 ### `LIMIT` before `OFFSET`
 
