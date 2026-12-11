@@ -166,6 +166,12 @@ internal static class ConnectionStringText
     )
     {
         int index = position;
+        // The runtime accepts empty entries. Keep absolute offsets for the endpoint code fix.
+        while (index < text.Length && (text[index] == ';' || char.IsWhiteSpace(text[index])))
+        {
+            index++;
+        }
+        position = index;
         while (index < text.Length && text[index] != '=' && text[index] != ';')
         {
             index++;
