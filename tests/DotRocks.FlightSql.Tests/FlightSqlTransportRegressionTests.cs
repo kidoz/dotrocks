@@ -13,6 +13,84 @@ namespace DotRocks.FlightSql.Tests;
 
 public sealed partial class FlightSqlTransportTests
 {
+    [Fact]
+    public async Task CanConnectAsync_ProbesFlightAndBalancesNestedOpens()
+    {
+        using IHost host = CreateHost();
+        CancellationToken token = TestContext.Current.CancellationToken;
+        await host.StartAsync(token).ConfigureAwait(true);
+        try
+        {
+            await using var connection = new DotRocksFlightSqlDbConnection(
+                new DotRocksFlightSqlOptions(GetServerAddress(host), "root", "secret")
+                {
+                    AllowInsecureTransport = true,
+                }
+            );
+            await using var context = new FlightContext(
+                new DbContextOptionsBuilder<FlightContext>().UseStarRocks(connection).Options
+            );
+            await context.Database.OpenConnectionAsync(token).ConfigureAwait(true);
+            Assert.True(await context.Database.CanConnectAsync(token).ConfigureAwait(true));
+            await context.Database.CloseConnectionAsync().ConfigureAwait(true);
+            Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+            QueryCapture capture = GetQueryCapture(host);
+            Assert.Equal("SELECT 1", capture.LastQuery);
+            capture.TokenExpired = true;
+            await context.Database.OpenConnectionAsync(token).ConfigureAwait(true);
+            var history = context.GetService<IHistoryRepository>();
+            await Assert
+                .ThrowsAsync<RpcException>(() => history.CreateIfNotExistsAsync(token))
+                .ConfigureAwait(true);
+            await context.Database.CloseConnectionAsync().ConfigureAwait(true);
+            Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+            Assert.False(await context.Database.CanConnectAsync(token).ConfigureAwait(true));
+            Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+        }
+        finally
+        {
+            await host.StopAsync(token).ConfigureAwait(true);
+        }
+    }
+
+    [Fact]
+    public void FailedHistoryWrite_ReleasesItsNestedOpen()
+    {
+        // Flight rejects synchronous writes locally. Even that failure must balance EF's Open.
+        using var connection = new DotRocksFlightSqlDbConnection(
+            new DotRocksFlightSqlOptions(new Uri("https://example.invalid"), "root", "")
+        );
+        using var context = new FlightContext(
+            new DbContextOptionsBuilder<FlightContext>().UseStarRocks(connection).Options
+        );
+        context.Database.OpenConnection();
+        var history = context.GetService<IHistoryRepository>();
+        Assert.Throws<NotSupportedException>(() => history.CreateIfNotExists());
+        Assert.Equal(System.Data.ConnectionState.Open, connection.State);
+        context.Database.CloseConnection();
+        Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+    }
+
+    [Fact]
+    public void CanConnect_RejectsUnreachableFlightEndpoint()
+    {
+        using var connection = new DotRocksFlightSqlDbConnection(
+            new DotRocksFlightSqlOptions(new Uri("grpc://127.0.0.1:1"), "root", "")
+            {
+                AllowInsecureTransport = true,
+                CommandTimeout = TimeSpan.FromSeconds(1),
+            }
+        );
+        using var context = new FlightContext(
+            new DbContextOptionsBuilder<FlightContext>().UseStarRocks(connection).Options
+        );
+        context.Database.OpenConnection();
+        Assert.False(context.Database.CanConnect());
+        Assert.Equal(System.Data.ConnectionState.Open, connection.State);
+        context.Database.CloseConnection();
+        Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+    }
+
     private const string SensitiveValue = "synthetic-private-value";
 
     [Theory]

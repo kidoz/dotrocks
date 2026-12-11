@@ -300,7 +300,7 @@ internal sealed class DotRocksHistoryRepository(HistoryRepositoryDependencies de
     )]
     private void ExecuteNonQueryOutsideMigrationTransaction(string commandText)
     {
-        bool opened = Dependencies.Connection.Open();
+        Dependencies.Connection.Open();
         try
         {
             using DbCommand command = Dependencies.Connection.DbConnection.CreateCommand();
@@ -309,10 +309,7 @@ internal sealed class DotRocksHistoryRepository(HistoryRepositoryDependencies de
         }
         finally
         {
-            if (opened)
-            {
-                Dependencies.Connection.Close();
-            }
+            Dependencies.Connection.Close();
         }
     }
 
@@ -326,9 +323,7 @@ internal sealed class DotRocksHistoryRepository(HistoryRepositoryDependencies de
         CancellationToken cancellationToken
     )
     {
-        bool opened = await Dependencies
-            .Connection.OpenAsync(cancellationToken)
-            .ConfigureAwait(false);
+        await Dependencies.Connection.OpenAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             using DbCommand command = Dependencies.Connection.DbConnection.CreateCommand();
@@ -337,10 +332,7 @@ internal sealed class DotRocksHistoryRepository(HistoryRepositoryDependencies de
         }
         finally
         {
-            if (opened)
-            {
-                await Dependencies.Connection.CloseAsync().ConfigureAwait(false);
-            }
+            await Dependencies.Connection.CloseAsync().ConfigureAwait(false);
         }
     }
 }

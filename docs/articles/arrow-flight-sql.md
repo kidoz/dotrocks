@@ -107,6 +107,10 @@ that server line.
 
 ## Asynchronous ADO.NET
 
+Opening a Flight connection defers authentication until first use. EF Core's `CanConnect` and
+`CanConnectAsync` execute `SELECT 1` through the configured read path. A successful MySQL
+read fallback counts as healthy when enabled. Disable read fallback to check Flight alone.
+
 ```csharp
 await using var connection = new DotRocksFlightSqlDbConnection(options);
 await connection.OpenAsync(cancellationToken);
