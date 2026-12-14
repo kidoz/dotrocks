@@ -45,30 +45,39 @@ internal static class SqlLiteralFormatter
 
     internal static string FormatDateTime(DateTime value, bool fixedScale)
     {
-        EnsureMicrosecondPrecision(value.Ticks);
-        return value.ToString(
-            fixedScale ? "yyyy-MM-dd HH:mm:ss.ffffff" : "yyyy-MM-dd HH:mm:ss.FFFFFF",
-            CultureInfo.InvariantCulture
-        );
+        long adjustment = MicrosecondRoundingAdjustment(value.Ticks);
+        if (adjustment > DateTime.MaxValue.Ticks - value.Ticks)
+        {
+            throw new DotRocksPrecisionLossException(
+                "Rounding to whole microseconds would exceed the StarRocks DATETIME range."
+            );
+        }
+
+        return value
+            .AddTicks(adjustment)
+            .ToString(
+                fixedScale ? "yyyy-MM-dd HH:mm:ss.ffffff" : "yyyy-MM-dd HH:mm:ss.FFFFFF",
+                CultureInfo.InvariantCulture
+            );
     }
 
     internal static string FormatTime(TimeOnly value, bool fixedScale)
     {
-        EnsureMicrosecondPrecision(value.Ticks);
-        return value.ToString(
+        // TimeOnly wraps at midnight, just like Connector/J's LocalTime.
+        var rounded = value.Add(TimeSpan.FromTicks(MicrosecondRoundingAdjustment(value.Ticks)));
+        return rounded.ToString(
             fixedScale ? "HH:mm:ss.ffffff" : "HH:mm:ss.FFFFFF",
             CultureInfo.InvariantCulture
         );
     }
 
-    private static void EnsureMicrosecondPrecision(long ticks)
+    // Match StarRocks Connector/J at six fractional digits. Ties advance to the next
+    // microsecond. Work in integer ticks so the date cannot affect fractional precision.
+    private static long MicrosecondRoundingAdjustment(long ticks)
     {
-        if (ticks % TimeSpan.TicksPerMicrosecond != 0)
-        {
-            throw new DotRocksPrecisionLossException(
-                "StarRocks temporal values require whole microseconds. Round or truncate the value explicitly before binding."
-            );
-        }
+        const long unit = TimeSpan.TicksPerMicrosecond;
+        long remainder = ticks % unit;
+        return remainder >= unit / 2 ? unit - remainder : -remainder;
     }
 
     private static string FormatSingle(float value)

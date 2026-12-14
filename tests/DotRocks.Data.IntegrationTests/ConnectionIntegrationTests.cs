@@ -80,6 +80,45 @@ public sealed class ConnectionIntegrationTests
         Assert.True(views.Rows.Count >= 1);
     }
 
+    [Theory]
+    [InlineData(DotRocksParameterMode.Auto)]
+    [InlineData(DotRocksParameterMode.ServerPrepared)]
+    public async Task DateTimeParameters_RoundLikeStarRocksConnectorJ(DotRocksParameterMode mode)
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        var token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.ParameterMode = mode;
+        if (mode == DotRocksParameterMode.ServerPrepared)
+        {
+            command.CommandText = "SELECT CAST(? AS DATETIME)";
+        }
+        else
+        {
+            command.CommandText = "SELECT CAST(@value AS DATETIME)";
+        }
+        var parameter = new DotRocksParameter { ParameterName = "value" };
+        command.Parameters.Add(parameter);
+        var date = new DateTime(2026, 12, 31, 12, 30, 45, DateTimeKind.Utc);
+        foreach (
+            var (input, expected) in new[]
+            {
+                (date.AddTicks(4), date),
+                (date.AddTicks(5), date.AddTicks(10)),
+                (date.AddTicks(1234567), date.AddTicks(1234570)),
+                (date.Date.AddDays(1).AddTicks(-5), date.Date.AddDays(1)),
+            }
+        )
+        {
+            parameter.Value = input;
+            var result = await command.ExecuteScalarAsync(token).ConfigureAwait(true);
+            Assert.Equal(expected, Assert.IsType<DateTime>(result));
+            Assert.Equal(input, parameter.Value);
+        }
+    }
+
     [Fact]
     public async Task ServerPrepared_ReusesCachedStatementAcrossExecutions()
     {

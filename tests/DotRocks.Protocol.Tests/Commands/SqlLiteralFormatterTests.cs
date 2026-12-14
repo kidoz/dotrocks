@@ -8,24 +8,49 @@ namespace DotRocks.Protocol.Tests.Commands;
 public sealed class SqlLiteralFormatterTests
 {
     [Theory]
-    [InlineData(1)]
-    [InlineData(9)]
-    public void TemporalValues_RejectSubMicrosecondTicks(int ticks)
+    [InlineData(0, "00:00:00")]
+    [InlineData(1, "00:00:00")]
+    [InlineData(4, "00:00:00")]
+    [InlineData(5, "00:00:00.000001")]
+    [InlineData(9, "00:00:00.000001")]
+    [InlineData(10, "00:00:00.000001")]
+    [InlineData(15, "00:00:00.000002")]
+    [InlineData(1234567, "00:00:00.123457")]
+    [InlineData(9999995, "00:00:01")]
+    public void TemporalValues_RoundHalfUpToMicroseconds(int ticks, string expected)
     {
-        foreach (
-            object value in new object[]
-            {
-                new DateTime(2026, 1, 1).AddTicks(ticks),
-                new TimeOnly(ticks),
-            }
-        )
-        {
-            Assert.Throws<DotRocksPrecisionLossException>(() => SqlLiteralFormatter.Format(value));
-            Assert.Throws<DotRocksPrecisionLossException>(() =>
-                BinaryParameterEncoder.BuildExecute(1, [value])
-            );
-        }
-        Assert.Equal("'00:00:00.000001'", SqlLiteralFormatter.Format(new TimeOnly(10)));
+        Assert.Equal($"'{expected}'", SqlLiteralFormatter.Format(new TimeOnly(ticks)));
+        Assert.Equal(
+            $"'1970-01-01 {expected}'",
+            SqlLiteralFormatter.Format(DateTime.UnixEpoch.AddTicks(ticks))
+        );
+    }
+
+    [Fact]
+    public void TemporalValues_CarryAcrossMidnight()
+    {
+        var date = new DateTime(2027, 1, 1).AddTicks(-5);
+        Assert.Equal("'2027-01-01 00:00:00'", SqlLiteralFormatter.Format(date));
+        Assert.Equal("'00:00:00'", SqlLiteralFormatter.Format(TimeOnly.MaxValue));
+        Assert.Equal(
+            BinaryParameterEncoder.BuildExecute(1, [new DateTime(2027, 1, 1), TimeOnly.MinValue]),
+            BinaryParameterEncoder.BuildExecute(1, [date, TimeOnly.MaxValue])
+        );
+    }
+
+    [Fact]
+    public void DateTime_RejectsRoundingBeyondTheLastMicrosecond()
+    {
+        Assert.Equal(
+            "'9999-12-31 23:59:59.999999'",
+            SqlLiteralFormatter.Format(DateTime.MaxValue.AddTicks(-5))
+        );
+        Assert.Throws<DotRocksPrecisionLossException>(() =>
+            SqlLiteralFormatter.Format(DateTime.MaxValue.AddTicks(-4))
+        );
+        Assert.Throws<DotRocksPrecisionLossException>(() =>
+            BinaryParameterEncoder.BuildExecute(1, [DateTime.MaxValue])
+        );
     }
 
     [Theory]

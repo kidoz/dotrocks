@@ -346,14 +346,13 @@ EF Core type mapping:
 | `CHAR`, `VARCHAR`, `STRING`, `TEXT` | `string` |
 | `JSON` | `string` |
 
-SQL parameters and EF Core literals require whole microseconds for `DateTime` and `TimeOnly`.
-Finer values, including some readings of `DateTime.UtcNow`, throw
-`DotRocksPrecisionLossException`. If truncation is appropriate, do it explicitly before binding.
+DotRocks rounds `DateTime` and `TimeOnly` parameters and EF Core literals to the nearest
+microsecond, matching the default behavior of StarRocks Connector/J 1.1.1. Half a microsecond
+rounds forward, so `12:30:45.1234565` becomes `12:30:45.123457`. You can bind `DateTime.UtcNow`
+directly. At midnight, `TimeOnly` wraps and `DateTime` advances to the next day. Rounding past
+the end of year 9999 throws `DotRocksPrecisionLossException`.
 
-```csharp
-var now = DateTime.UtcNow;
-var timestamp = now.AddTicks(-(now.Ticks % TimeSpan.TicksPerMicrosecond));
-```
+For exact range filters, [align the bounds with the comparison operators](docs/articles/ef-core-queries.md#temporal-precision).
 
 A `byte` property is stored as `SMALLINT`. StarRocks has no unsigned integer types, and signed
 `TINYINT` cannot store values from 0 through 255.
