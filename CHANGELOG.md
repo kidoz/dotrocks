@@ -8,6 +8,12 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+### Changed
+- Round `DateTime` and `TimeOnly` SQL parameters and EF Core literals to the nearest
+  microsecond, with ties rounded forward, matching the default behavior of StarRocks
+  Connector/J 1.1.1. Sub-microsecond values such as `DateTime.UtcNow` are accepted.
+  Rounding beyond year 9999 still throws `DotRocksPrecisionLossException`.
+
 ## [1.8.2] - 2026-12-12
 
 ### Changed
