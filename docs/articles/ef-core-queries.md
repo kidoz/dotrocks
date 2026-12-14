@@ -50,12 +50,29 @@ that .NET rejects. A live check on StarRocks 4.1.6 returned `3`, `-3`, `130`, an
 `ROUND(CAST(125 AS DOUBLE), -1)`, and `ROUND(CAST(135 AS DOUBLE), -1)`.
 Use explicit SQL when StarRocks rounding semantics are desired.
 
+### Temporal precision
+
 Constants that EF inlines into SQL (`EF.Constant(...)`, or an inline array in `Contains`) use the
 StarRocks literal forms: `DATE '…'`, `DATETIME '…'` with microsecond precision, and a plain
 quoted string for `TimeOnly`. EF's default `TIMESTAMP '…'` and `TIME '…'` forms are not StarRocks
-syntax. Both inlined literals and ADO.NET parameters throw `DotRocksPrecisionLossException`
-when a `DateTime` or `TimeOnly` value contains a fraction of a microsecond. Round or truncate
-these values explicitly before using them in a query.
+syntax. DotRocks rounds both literals and bound parameters to the nearest microsecond, with
+ties going forward. This matches the default six-digit behavior of StarRocks Connector/J 1.1.1.
+DotRocks applies the same rule regardless of session SQL mode. Rounding can advance the date
+or wrap a `TimeOnly` to midnight. Rounding past year 9999 throws `DotRocksPrecisionLossException`.
+
+When the exact boundary matters, align it before building the query. For example, a row stored
+at `.123456` falls outside a range starting at `.1234561`. Rounding the start down and using
+`>=` would include that row. For an inclusive range, use a strict lower comparison when the
+start falls between microseconds. The upper bound can always be truncated.
+
+```csharp
+var start = fromTime.AddTicks(-(fromTime.Ticks % TimeSpan.TicksPerMicrosecond));
+var end = toTime.AddTicks(-(toTime.Ticks % TimeSpan.TicksPerMicrosecond));
+var query = context.Events.Where(e => e.OccurredAt <= end);
+query = fromTime == start
+    ? query.Where(e => e.OccurredAt >= start)
+    : query.Where(e => e.OccurredAt > start);
+```
 
 ### `LIMIT` before `OFFSET`
 

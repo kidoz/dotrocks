@@ -10,16 +10,19 @@ namespace DotRocks.EntityFrameworkCore.Tests;
 public sealed class DotRocksTypeMappingTests
 {
     [Fact]
-    public void TemporalLiterals_RejectSubMicrosecondTicks()
+    public void TemporalLiterals_RoundToSixFractionalDigits()
     {
         IRelationalTypeMappingSource source = CreateMappingSource();
-        Assert.Throws<DotRocksPrecisionLossException>(() =>
-            source
-                .FindMapping(typeof(DateTime))!
-                .GenerateSqlLiteral(new DateTime(2026, 1, 2).AddTicks(1))
+        var dateTime = source.FindMapping(typeof(DateTime))!;
+        var time = source.FindMapping(typeof(TimeOnly))!;
+        Assert.Equal(
+            "DATETIME '2026-01-02 00:00:00.000001'",
+            dateTime.GenerateSqlLiteral(new DateTime(2026, 1, 2).AddTicks(5))
         );
+        Assert.Equal("'00:00:00.000001'", time.GenerateSqlLiteral(new TimeOnly(9)));
+        Assert.Equal("'00:00:00.000000'", time.GenerateSqlLiteral(TimeOnly.MaxValue));
         Assert.Throws<DotRocksPrecisionLossException>(() =>
-            source.FindMapping(typeof(TimeOnly))!.GenerateSqlLiteral(new TimeOnly(9))
+            dateTime.GenerateSqlLiteral(DateTime.MaxValue)
         );
     }
 
