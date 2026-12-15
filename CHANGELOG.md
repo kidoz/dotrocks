@@ -8,6 +8,20 @@ version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+### Added
+- Stream wide binary and text fields incrementally with `CommandBehavior.SequentialAccess`
+  on native SQL commands. Read columns and offsets in increasing order. Whole-value accessors
+  still materialize the requested field, and the logical packet limit still applies.
+
+### Fixed
+- Reject overlapping operations on the same Stream Load transaction before dispatch.
+- Release Flight SQL and fallback reader resources on explicit close and honor
+  `CloseConnection`, `SchemaOnly` and `SingleRow`. Limit batch results under `SingleResult`
+  and `SingleRow` while executing every command.
+- Avoid copying binary values and decoding other Arrow values during null checks.
+- Reject command and batch timeouts above 4,294,967 seconds before execution so a failed
+  timeout configuration leaves the command usable.
+
 ## [1.8.3] - 2026-12-14
 
 ### Changed
