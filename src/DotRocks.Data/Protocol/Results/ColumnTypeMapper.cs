@@ -89,6 +89,19 @@ internal static class ColumnTypeMapper
             _ => throw CreateUnsupportedTypeException(column.ColumnType),
         };
 
+    internal static void ValidateTextLength(ColumnDefinition column, int length)
+    {
+        // StarRocks DECIMAL has at most 76 digits. Allow modest lexical padding, but
+        // reject hostile wire values before allocating a string or constructing a BigInteger.
+        if (
+            (ColumnType)column.ColumnType is ColumnType.Decimal or ColumnType.NewDecimal
+            && length > 128
+        )
+        {
+            throw new MalformedPacketException("Decimal wire value exceeds the supported length.");
+        }
+    }
+
     public static object ParseTextValue(ColumnDefinition column, ReadOnlySpan<byte> bytes)
     {
         ColumnType columnType = ToColumnType(column.ColumnType);
@@ -105,12 +118,7 @@ internal static class ColumnTypeMapper
                 return bytes.ToArray();
         }
 
-        // StarRocks DECIMAL has at most 76 digits. Allow modest lexical padding, but
-        // reject hostile wire values before allocating a string or constructing a BigInteger.
-        if (columnType is ColumnType.Decimal or ColumnType.NewDecimal && bytes.Length > 128)
-        {
-            throw new MalformedPacketException("Decimal wire value exceeds the supported length.");
-        }
+        ValidateTextLength(column, bytes.Length);
 
         try
         {

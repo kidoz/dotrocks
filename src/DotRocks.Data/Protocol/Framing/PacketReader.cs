@@ -8,7 +8,7 @@ namespace DotRocks.Data.Protocol.Framing;
 /// payloads and verifying packet sequence ids. A connection that closes mid-message or a packet
 /// arriving out of order raises <see cref="MalformedPacketException"/>.
 /// </summary>
-internal sealed class PacketReader
+internal sealed partial class PacketReader
 {
     public const int MaxMetadataBlockLength = 4 * 1024 * 1024;
 

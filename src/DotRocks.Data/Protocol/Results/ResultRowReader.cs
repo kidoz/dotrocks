@@ -3,15 +3,6 @@ using DotRocks.Data.Protocol.Framing;
 namespace DotRocks.Data.Protocol.Results;
 
 /// <summary>
-/// Decodes one result-set row payload. The text and binary protocols share the packet-level row
-/// loop and differ only in this row encoding.
-/// </summary>
-internal delegate object?[] ResultRowDecoder(
-    ReadOnlySpan<byte> rowPayload,
-    IReadOnlyList<ColumnDefinition> columns
-);
-
-/// <summary>
 /// Reads result-set rows packet by packet until the terminating EOF packet, surfacing an ERR
 /// packet sent in place of a row (a server that aborts the query mid-stream — timeout, kill —
 /// reports the real server error that way) as the corresponding exception. This is the single
@@ -22,14 +13,19 @@ internal sealed class ResultRowReader
 {
     private readonly PacketReader _reader;
     private readonly uint? _connectionId;
-    private readonly ResultRowDecoder _decodeRow;
     private bool _isConsumed;
+    private readonly bool _binary;
+    private PacketReader.PayloadCursor? _cursor;
+    private SequentialRow? _wideRow;
+    public SequentialRow? CurrentSequentialRow { get; private set; }
+
+    public void EnableSequentialAccess() => _cursor = new PacketReader.PayloadCursor(_reader);
 
     private ResultRowReader(
         PacketReader reader,
         IReadOnlyList<ColumnDefinition> columns,
         uint? connectionId,
-        ResultRowDecoder decodeRow
+        bool binary
     )
     {
         ArgumentNullException.ThrowIfNull(reader);
@@ -37,7 +33,7 @@ internal sealed class ResultRowReader
         _reader = reader;
         Columns = columns;
         _connectionId = connectionId;
-        _decodeRow = decodeRow;
+        _binary = binary;
     }
 
     /// <summary>Creates a reader for text-protocol rows (<c>COM_QUERY</c> responses).</summary>
@@ -45,26 +41,14 @@ internal sealed class ResultRowReader
         PacketReader reader,
         IReadOnlyList<ColumnDefinition> columns,
         uint? connectionId
-    ) =>
-        new(
-            reader,
-            columns,
-            connectionId,
-            static (payload, rowColumns) => TextResultParser.ReadTextRow(payload, rowColumns)
-        );
+    ) => new(reader, columns, connectionId, binary: false);
 
     /// <summary>Creates a reader for binary-protocol rows (<c>COM_STMT_EXECUTE</c> responses).</summary>
     public static ResultRowReader ForBinary(
         PacketReader reader,
         IReadOnlyList<ColumnDefinition> columns,
         uint? connectionId
-    ) =>
-        new(
-            reader,
-            columns,
-            connectionId,
-            static (payload, rowColumns) => BinaryResultRowDecoder.Decode(payload, rowColumns)
-        );
+    ) => new(reader, columns, connectionId, binary: true);
 
     public IReadOnlyList<ColumnDefinition> Columns { get; }
 
@@ -77,6 +61,12 @@ internal sealed class ResultRowReader
         if (_isConsumed)
         {
             return null;
+        }
+
+        if (_cursor is not null)
+        {
+            return await ReadSequentialAsync(_cursor, true, cancellationToken)
+                .ConfigureAwait(false);
         }
 
         using PooledPayload rowPayload = await _reader
@@ -92,8 +82,77 @@ internal sealed class ResultRowReader
             return null;
         }
 
+        if (_cursor is not null)
+        {
+            var read = ReadSequentialAsync(_cursor, false, CancellationToken.None);
+            return read.IsCompletedSuccessfully
+                ? read.Result
+                : read.AsTask().GetAwaiter().GetResult();
+        }
+
         using PooledPayload rowPayload = _reader.ReadPayloadPooled();
         return DecodeRowPayload(rowPayload.Span);
+    }
+
+    private async ValueTask<object?[]?> ReadSequentialAsync(
+        PacketReader.PayloadCursor cursor,
+        bool asynchronous,
+        CancellationToken token
+    )
+    {
+        if (CurrentSequentialRow is not null)
+        {
+            await CurrentSequentialRow.FinishAsync(asynchronous, token).ConfigureAwait(false);
+            CurrentSequentialRow = null;
+        }
+        await BeginPayloadAsync(cursor, asynchronous, token).ConfigureAwait(false);
+        if (_isConsumed)
+        {
+            return null;
+        }
+        if (cursor.FullyBuffered)
+        {
+            return DecodeValues(cursor.Bytes);
+        }
+        _wideRow ??= new SequentialRow(cursor, Columns, _binary);
+        await _wideRow.BeginAsync(asynchronous, token).ConfigureAwait(false);
+        CurrentSequentialRow = _wideRow;
+        // A non-null row denotes successful positioning. Accessors read from the cursor.
+        return [];
+    }
+
+    private async ValueTask DrainSequentialAsync(
+        PacketReader.PayloadCursor cursor,
+        bool asynchronous,
+        CancellationToken token
+    )
+    {
+        await cursor.DrainAsync(asynchronous, token).ConfigureAwait(false);
+        CurrentSequentialRow = null;
+        while (!_isConsumed)
+        {
+            await BeginPayloadAsync(cursor, asynchronous, token).ConfigureAwait(false);
+            await cursor.DrainAsync(asynchronous, token).ConfigureAwait(false);
+        }
+    }
+
+    private async ValueTask BeginPayloadAsync(
+        PacketReader.PayloadCursor cursor,
+        bool asynchronous,
+        CancellationToken token
+    )
+    {
+        await cursor.BeginAsync(asynchronous, token).ConfigureAwait(false);
+        if (!cursor.FullyBuffered && ResultPacket.IsError(cursor.Bytes))
+        {
+            // Cap diagnostic text at the cursor window, but consume the complete error
+            // before releasing the connection.
+            DotRocksException error = ResultPacket.ReadError(cursor.Bytes, _connectionId);
+            await cursor.DrainAsync(asynchronous, token).ConfigureAwait(false);
+            _isConsumed = true;
+            throw error;
+        }
+        CheckTerminator(cursor.Bytes);
     }
 
     /// <summary>
@@ -103,46 +162,50 @@ internal sealed class ResultRowReader
     /// </summary>
     public async ValueTask DrainAsync(CancellationToken cancellationToken)
     {
+        if (_cursor is not null)
+        {
+            await DrainSequentialAsync(_cursor, true, cancellationToken).ConfigureAwait(false);
+            return;
+        }
         while (!_isConsumed)
         {
             using PooledPayload rowPayload = await _reader
                 .ReadPayloadPooledAsync(cancellationToken)
                 .ConfigureAwait(false);
-            ProcessDrainedPayload(rowPayload.Span);
+            CheckTerminator(rowPayload.Span);
         }
     }
 
     public void Drain()
     {
+        if (_cursor is not null)
+        {
+            DrainSequentialAsync(_cursor, false, CancellationToken.None)
+                .AsTask()
+                .GetAwaiter()
+                .GetResult();
+            return;
+        }
         while (!_isConsumed)
         {
             using PooledPayload rowPayload = _reader.ReadPayloadPooled();
-            ProcessDrainedPayload(rowPayload.Span);
+            CheckTerminator(rowPayload.Span);
         }
     }
 
     private object?[]? DecodeRowPayload(ReadOnlySpan<byte> rowPayload)
     {
-        if (ResultPacket.IsError(rowPayload))
-        {
-            _isConsumed = true;
-            throw ResultPacket.ReadError(rowPayload, _connectionId);
-        }
-
-        // Rows are terminated by an EOF packet only. A 0x00 first byte is a row whose first
-        // column is an empty string, not an OK terminator; treating it as a terminator would
-        // silently truncate the result set.
-        if (ResultPacket.IsEndOfResultSet(rowPayload))
-        {
-            _isConsumed = true;
-            ResultPacket.EnsureSingleResultTerminator(rowPayload);
-            return null;
-        }
-
-        return _decodeRow(rowPayload, Columns);
+        CheckTerminator(rowPayload);
+        return _isConsumed ? null : DecodeValues(rowPayload);
     }
 
-    private void ProcessDrainedPayload(ReadOnlySpan<byte> rowPayload)
+    private object?[] DecodeValues(ReadOnlySpan<byte> payload) =>
+        _binary
+            ? BinaryResultRowDecoder.Decode(payload, Columns)
+            : TextResultParser.ReadTextRow(payload, Columns);
+
+    // Only EOF terminates rows. A leading 0x00 can be an empty string or a binary row.
+    private void CheckTerminator(ReadOnlySpan<byte> rowPayload)
     {
         if (ResultPacket.IsError(rowPayload))
         {

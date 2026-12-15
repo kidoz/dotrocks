@@ -10,9 +10,9 @@ each decision.
 > and the protocol result types. This article mirrors them; when the two disagree, the source
 > wins.
 
-## Rows stream; memory is bounded per row
+## Default row streaming
 
-`ExecuteReaderAsync` returns as soon as the column metadata arrives. Each `ReadAsync` then
+`ExecuteReaderAsync` returns as soon as the column metadata arrives. By default, each `ReadAsync` then
 reads exactly one row packet off the wire and decodes it, so memory use is bounded by the
 **widest single row**, not by the size of the result set:
 
@@ -33,17 +33,41 @@ This is enforced, not just intended: a live test scans 100,000 rows and asserts 
 opening the reader allocates almost nothing and that the whole drain stays under a per-row
 allocation ceiling while retaining nothing afterwards.
 
-**The guarantee is per row, not per field.** A single very large value is materialized whole.
-`GetStream` and `GetTextReader` exist for API compatibility but read from the already-decoded
-value, and `CommandBehavior.SequentialAccess` is accepted without imposing restrictions or
-saving memory. A value larger than the reader's maximum logical packet size fails with an
-error naming that limit.
+## Stream a large field
+
+For a single command using the native SQL transport, pass `CommandBehavior.SequentialAccess`
+to read wide rows through a 16 KiB buffer. This works for text and server-prepared queries.
+Use `GetStream` or `GetBytes` for binary columns and `GetTextReader` or `GetChars` for text.
+
+```csharp
+await using var reader = await command.ExecuteReaderAsync(
+    CommandBehavior.SequentialAccess, cancellationToken);
+while (await reader.ReadAsync(cancellationToken))
+{
+    if (await reader.IsDBNullAsync(0, cancellationToken))
+        continue;
+
+    await using var field = reader.GetStream(0);
+    await field.CopyToAsync(destination, 8192, cancellationToken);
+}
+```
+
+Read columns in increasing ordinal order and move forward through each field. Dispose the
+field stream before advancing. The reader skips unread bytes when you move to the next
+column or row. Going backwards on a streamed row throws `InvalidOperationException`.
+Rows that fit in the buffer may be decoded immediately. Use the default mode for random access.
+
+`GetValue`, `GetString`, `GetFieldValue<T>` and requesting the character count with a null
+`GetChars` buffer materialize the value. Read into a non-null buffer for bounded memory.
+A null `GetBytes` buffer can report binary length directly. The logical packet size limit still
+applies to the entire row. Batches retain their buffered behavior.
 
 ## Time is bounded per fetch, not per query
 
 `CommandTimeout` applies to **each row fetch**, re-armed as the reader advances. A stalled
 server fails the read; a legitimately long scan that keeps producing rows is not cut off by
-one total budget. `CommandTimeout = 0` disables it entirely, as elsewhere in ADO.NET.
+one total budget. Sequential field reads also re-arm the timeout for each fetch.
+`CommandTimeout = 0` disables it entirely, as elsewhere in ADO.NET.
 
 `DbCommand.Cancel()` works while rows are being read, and the token passed to `ReadAsync`
 cancels an in-flight fetch. A timed-out or cancelled read leaves the connection mid-stream, so

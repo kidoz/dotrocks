@@ -78,6 +78,13 @@ internal static class PerformanceBudgetCatalog
         new ReadOnlyDictionary<string, PerformanceBudget>(
             new Dictionary<string, PerformanceBudget>(StringComparer.Ordinal)
             {
+                // One 16 KiB cursor plus reader state. Even the smaller 256 KiB case must
+                // fail the allocation budget if the full value is ever copied again.
+                ["StreamBinaryField"] = new(
+                    "StreamBinaryField",
+                    MaxMeanNanoseconds: 2_000_000,
+                    MaxAllocatedBytes: 32_768
+                ),
                 ["WriteLengthEncodedRow"] = new(
                     "WriteLengthEncodedRow",
                     MaxMeanNanoseconds: 5_000,

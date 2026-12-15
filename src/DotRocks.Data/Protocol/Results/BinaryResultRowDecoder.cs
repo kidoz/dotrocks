@@ -40,7 +40,12 @@ internal static class BinaryResultRowDecoder
         return values;
     }
 
-    private static object DecodeValue(ref ProtocolReader reader, ColumnDefinition column)
+    private static object DecodeValue(ref ProtocolReader reader, ColumnDefinition column) =>
+        DecodeScalar(ref reader, column)
+        ?? ColumnTypeMapper.ParseTextValue(column, reader.ReadLengthEncodedBytes(out _));
+
+    // A null return leaves the length prefix untouched so a sequential reader can stream the field.
+    internal static object? DecodeScalar(ref ProtocolReader reader, ColumnDefinition column)
     {
         switch ((ColumnType)column.ColumnType)
         {
@@ -70,9 +75,7 @@ internal static class BinaryResultRowDecoder
             case ColumnType.Time:
                 return DecodeTime(ref reader);
             default:
-                // Decimal, varchar, string, JSON, blob, bit, etc. are length-encoded text.
-                ReadOnlySpan<byte> bytes = reader.ReadLengthEncodedBytes(out _);
-                return ColumnTypeMapper.ParseTextValue(column, bytes);
+                return null;
         }
     }
 

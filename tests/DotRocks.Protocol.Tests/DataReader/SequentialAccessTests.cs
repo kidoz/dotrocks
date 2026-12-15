@@ -1,0 +1,327 @@
+using System.Data;
+using System.Text;
+using DotRocks.Data;
+using DotRocks.Data.Protocol.Framing;
+using DotRocks.Data.Protocol.Results;
+using DotRocks.Data.Protocol.Serialization;
+using DotRocks.Protocol.Tests.TestInfrastructure;
+using Xunit;
+
+namespace DotRocks.Protocol.Tests.DataReader;
+
+public sealed class SequentialAccessTests
+{
+    [Theory]
+    [InlineData(256 * 1024)]
+    [InlineData(4 * 1024 * 1024)]
+    public void GetBytes_ReadsWideFieldsWithBoundedMemory(int size)
+    {
+        byte[] value = new byte[size];
+        for (int i = 0; i < size; i++)
+        {
+            value[i] = (byte)(i % 251);
+        }
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets);
+        using var row = new ProtocolWriter();
+        row.WriteLengthEncodedBytes(value);
+        writer.WritePayload(row.WrittenSpan);
+        writer.WritePayload([0xfe, 0, 0, 2, 0]);
+        packets.Position = 0;
+        var buffer = new byte[4096];
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        using var reader = CreateReader(packets, [Column(ColumnType.Blob)]);
+        Assert.True(reader.Read());
+        Assert.Equal(size, reader.GetBytes(0, 0, null, 0, 0));
+        long firstRead = packets.Position;
+        int offset = 0;
+        while (offset < size)
+        {
+            int read = (int)reader.GetBytes(0, offset, buffer, 0, buffer.Length);
+            if (read == 0 || !buffer.AsSpan(0, read).SequenceEqual(value.AsSpan(offset, read)))
+            {
+                Assert.Fail("Binary chunk mismatch.");
+            }
+            offset += read;
+        }
+        Assert.False(reader.Read());
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        TestContext.Current.TestOutputHelper!.WriteLine(
+            $"Payload {size}, initial read {firstRead}, allocated {allocated}"
+        );
+        Assert.True(
+            firstRead <= 65536 && allocated < 131072,
+            $"Payload {size}, initial read {firstRead}, allocated {allocated}"
+        );
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ReadAsync_SkipsPartialFieldsAndDecodesFollowingColumns(bool binary)
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var packets = new MemoryStream();
+        const int packetSize = 4096;
+        var writer = new PacketWriter(packets, packetSize);
+        using var row = new ProtocolWriter();
+        if (binary)
+        {
+            row.WriteByte(0);
+            row.WriteByte(1 << 3);
+        }
+        row.WriteLengthEncodedBytes(new byte[50_000]);
+        if (binary)
+        {
+            row.WriteFixedInteger(42, 4);
+        }
+        else
+        {
+            row.WriteByte(ProtocolConstants.NullValueMarker);
+            row.WriteLengthEncodedBytes("42"u8);
+        }
+        row.WriteLengthEncodedString(new string('λ', 25_000), Encoding.UTF8);
+        writer.WritePayload(row.WrittenSpan);
+        writer.WritePayload(row.WrittenSpan);
+        writer.WritePayload([0xfe, 0, 0, 2, 0]);
+        packets.Position = 0;
+        using var reader = CreateReader(
+            packets,
+            [
+                Column(ColumnType.Blob),
+                Column(ColumnType.VarString),
+                Column(ColumnType.Long),
+                Column(ColumnType.VarString),
+            ],
+            binary,
+            packetSize
+        );
+        Assert.True(reader.HasRows);
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        using var stream = reader.GetStream(0);
+        var buffer = new byte[128];
+        Assert.Equal(128, await stream.ReadAsync(buffer, token).ConfigureAwait(true));
+        Assert.True(await reader.IsDBNullAsync(1, token).ConfigureAwait(true));
+        Assert.Equal(42, await reader.GetFieldValueAsync<int>(2, token).ConfigureAwait(true));
+        Assert.Throws<InvalidOperationException>(() => reader.GetValue(0));
+        using var text = reader.GetTextReader(3);
+        Assert.Equal(
+            new string('λ', 25_000),
+            await text.ReadToEndAsync(token).ConfigureAwait(true)
+        );
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        await Assert
+            .ThrowsAsync<InvalidOperationException>(() => stream.ReadAsync(buffer, token).AsTask())
+            .ConfigureAwait(true);
+        Assert.Equal(
+            50_000,
+            (await reader.GetFieldValueAsync<byte[]>(0, token).ConfigureAwait(true)).Length
+        );
+        Assert.Equal(42, reader.GetInt32(2));
+        Assert.False(await reader.ReadAsync(token).ConfigureAwait(true));
+    }
+
+    [Fact]
+    public void Read_TransitionsBetweenSmallAndWideRows()
+    {
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets);
+        writer.WritePayload(StarRocksPacketFactory.TextRow("first"));
+        writer.WritePayload(StarRocksPacketFactory.TextRow(new string('x', 50000)));
+        writer.WritePayload(StarRocksPacketFactory.TextRow("last"));
+        writer.WritePayload(StarRocksPacketFactory.Eof());
+        packets.Position = 0;
+        using var reader = CreateReader(packets, [Column(ColumnType.VarString)]);
+        Assert.True(reader.Read());
+        Assert.Equal("first", reader.GetString(0));
+        Assert.True(reader.Read());
+        using (var field = reader.GetTextReader(0))
+        {
+            Assert.Equal('x', field.Read());
+        }
+        Assert.True(reader.Read());
+        Assert.Equal("last", reader.GetString(0));
+        Assert.False(reader.Read());
+    }
+
+    [Fact]
+    public void Read_EnforcesLogicalSizeLimitAcrossContinuations()
+    {
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets, 4096);
+        writer.WritePayload(StarRocksPacketFactory.TextRow(new string('x', 50000)));
+        packets.Position = 0;
+        var rows = ResultRowReader.ForText(
+            new PacketReader(packets, 4096, 32768),
+            [Column(ColumnType.VarString)],
+            null
+        );
+        using var reader = new DotRocksDataReader(
+            StreamingQueryResult.FromRows(rows.Columns, rows),
+            behavior: CommandBehavior.SequentialAccess
+        );
+        Assert.Throws<DotRocksException>(() => reader.Read());
+    }
+
+    [Fact]
+    public void GetChars_PreservesUtf8AcrossChunksAndRejectsBackwardSeeks()
+    {
+        string value = "\uFEFF" + string.Concat(Enumerable.Repeat("aλ😀", 10_000));
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets);
+        using var row = new ProtocolWriter();
+        row.WriteLengthEncodedString(value, Encoding.UTF8);
+        writer.WritePayload(row.WrittenSpan);
+        writer.WritePayload([0xfe, 0, 0, 2, 0]);
+        packets.Position = 0;
+        using var reader = CreateReader(packets, [Column(ColumnType.VarString)]);
+        Assert.True(reader.Read());
+        char[] chars = new char[value.Length];
+        for (int offset = 0; offset < value.Length; offset += 257)
+        {
+            int length = Math.Min(257, value.Length - offset);
+            Assert.Equal(length, reader.GetChars(0, offset, chars, offset, length));
+        }
+        Assert.Equal(value, new string(chars));
+        Assert.Throws<InvalidOperationException>(() => reader.GetChars(0, 0, chars, 0, 1));
+        Assert.False(reader.Read());
+    }
+
+    [Fact]
+    public async Task DisposeAsync_DrainsExactMultipleAndStopsBeforeNextMessage()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets, 4096);
+        using var row = new ProtocolWriter();
+        row.WriteLengthEncodedBytes(new byte[32768 - 3]);
+        Assert.Equal(32768, row.Length);
+        writer.WritePayload(row.WrittenSpan);
+        writer.WritePayload(row.WrittenSpan);
+        writer.WritePayload([0xfe, 0, 0, 2, 0]);
+        long end = packets.Position;
+        writer.WritePayload([1, 2, 3]);
+        packets.Position = 0;
+        using var reader = CreateReader(packets, [Column(ColumnType.Blob)], packetSize: 4096);
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        using var stream = reader.GetStream(0);
+        Assert.Equal(7, await stream.ReadAsync(new byte[7], token).ConfigureAwait(true));
+        await reader.DisposeAsync().ConfigureAwait(true);
+        Assert.Equal(end, packets.Position);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Read_RejectsMalformedWideRow(bool badSequence)
+    {
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets, 4096);
+        using var row = new ProtocolWriter();
+        row.WriteLengthEncodedBytes(new byte[50000]);
+        if (!badSequence)
+        {
+            row.WriteByte(1);
+        }
+        writer.WritePayload(row.WrittenSpan);
+        if (badSequence)
+        {
+            packets.GetBuffer()[5 * 4100 + 3] = 123;
+        }
+        packets.Position = 0;
+        using var reader = CreateReader(packets, [Column(ColumnType.Blob)], packetSize: 4096);
+        Assert.True(reader.Read());
+        Assert.Throws<DotRocksException>(() => reader.Read());
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task InterruptedFieldRead_RetiresTheConnection(bool cancel)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var server = FakeStarRocksServer.Start(async stream =>
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            var request = new PacketReader(stream);
+            await request.ReadPayloadAsync(token).ConfigureAwait(true);
+            var response = new PacketWriter(stream);
+            response.ResetSequence(request.SequenceId);
+            await response.WritePayloadAsync(new byte[] { 1 }, token).ConfigureAwait(true);
+            await response
+                .WritePayloadAsync(
+                    StarRocksPacketFactory.ColumnDefinition("data", (byte)ColumnType.Blob),
+                    token
+                )
+                .ConfigureAwait(true);
+            await response
+                .WritePayloadAsync(StarRocksPacketFactory.Eof(), token)
+                .ConfigureAwait(true);
+
+            // Declare a 50,000-byte blob, deliver only the first 16 KiB, then stall.
+            byte[] prefix = new byte[MySqlPacket.HeaderLength + 16 * 1024];
+            new PacketHeader(50_003, response.SequenceId).WriteTo(prefix);
+            prefix[4] = ProtocolConstants.LengthEncodedTwoBytePrefix;
+            prefix[5] = 0x50;
+            prefix[6] = 0xc3;
+            await stream.WriteAsync(prefix, token).ConfigureAwait(true);
+            await release.Task.WaitAsync(token).ConfigureAwait(true);
+        });
+        try
+        {
+            using var connection = new DotRocksConnection(server.ConnectionString);
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT data FROM test";
+            command.CommandTimeout = cancel ? 10 : 1;
+            using var reader = await command
+                .ExecuteReaderAsync(CommandBehavior.SequentialAccess, token)
+                .ConfigureAwait(true);
+            Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+            using var field = reader.GetStream(0);
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
+            Task read = field.ReadAsync(new byte[32 * 1024], cancellation.Token).AsTask();
+            Assert.False(read.IsCompleted);
+            if (cancel)
+            {
+                await cancellation.CancelAsync().ConfigureAwait(true);
+                await Assert
+                    .ThrowsAnyAsync<OperationCanceledException>(() => read)
+                    .ConfigureAwait(true);
+            }
+            else
+            {
+                var error = await Assert
+                    .ThrowsAsync<DotRocksException>(() => read)
+                    .ConfigureAwait(true);
+                Assert.Contains("timed out", error.Message, StringComparison.OrdinalIgnoreCase);
+            }
+            Assert.Equal(ConnectionState.Closed, connection.State);
+        }
+        finally
+        {
+            release.TrySetResult();
+        }
+    }
+
+    private static DotRocksDataReader CreateReader(
+        Stream stream,
+        ColumnDefinition[] columns,
+        bool binary = false,
+        int packetSize = MySqlPacket.MaxPacketPayloadLength
+    )
+    {
+        var packets = new PacketReader(stream, packetSize);
+        var rows = binary
+            ? ResultRowReader.ForBinary(packets, columns, null)
+            : ResultRowReader.ForText(packets, columns, null);
+        return new DotRocksDataReader(
+            StreamingQueryResult.FromRows(columns, rows),
+            behavior: CommandBehavior.SequentialAccess
+        );
+    }
+
+    private static ColumnDefinition Column(ColumnType type) =>
+        new("def", "", "", "", "value", "value", 0x21, uint.MaxValue, (byte)type, 0, 0);
+}

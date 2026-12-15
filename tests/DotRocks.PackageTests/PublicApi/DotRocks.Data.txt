@@ -140,6 +140,7 @@ public sealed class DotRocks.Data.DotRocksDataReader System.Data.Common.DbDataRe
   public virtual method System.String GetDataTypeName(System.Int32 ordinal)
   public virtual method System.String GetName(System.Int32 ordinal)
   public virtual method System.String GetString(System.Int32 ordinal)
+  public virtual method System.Threading.Tasks.Task<System.Boolean> IsDBNullAsync(System.Int32 ordinal, System.Threading.CancellationToken cancellationToken)
   public virtual method System.Threading.Tasks.Task<System.Boolean> NextResultAsync(System.Threading.CancellationToken cancellationToken)
   public virtual method System.Threading.Tasks.Task<System.Boolean> ReadAsync(System.Threading.CancellationToken cancellationToken)
   public virtual method System.Threading.Tasks.Task<System.Collections.ObjectModel.ReadOnlyCollection<System.Data.Common.DbColumn>> GetColumnSchemaAsync(System.Threading.CancellationToken cancellationToken)

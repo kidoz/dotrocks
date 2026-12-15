@@ -22,15 +22,14 @@ namespace DotRocks.Data;
 /// <c>DbCommand.Cancel()</c>.
 /// </para>
 /// <para>
-/// <c>CommandBehavior.SequentialAccess</c> is accepted but imposes no restrictions and yields no
-/// additional memory benefit, because a row is decoded as a unit before any accessor runs. That
-/// also means <see cref="GetStream"/>, <see cref="GetTextReader"/>, <see cref="GetBytes"/>, and
-/// <see cref="GetChars"/> read from an already-materialized value; columns may be read in any
-/// order and more than once. Per-field streaming for values larger than one packet is not
-/// implemented.
+/// With <c>CommandBehavior.SequentialAccess</c>, read columns and offsets in increasing order.
+/// On wide rows, <see cref="GetStream"/>, <see cref="GetTextReader"/>, <see cref="GetBytes"/>
+/// and <see cref="GetChars"/> with a destination buffer read incrementally. Finish using the
+/// stream before advancing to another column or row. Whole-value accessors still materialize
+/// the requested field. The logical packet size limit applies in both modes.
 /// </para>
 /// </remarks>
-public sealed class DotRocksDataReader
+public sealed partial class DotRocksDataReader
     : DbDataReader,
         IEnumerable<IDataRecord>,
         IDbColumnSchemaGenerator
@@ -88,6 +87,10 @@ public sealed class DotRocksDataReader
     {
         _streamingResult = result;
         _rowReader = result.RowReader;
+        if ((behavior & CommandBehavior.SequentialAccess) != 0)
+        {
+            _rowReader?.EnableSequentialAccess();
+        }
         _columns = result.Columns;
         _connection = connection;
         _behavior = behavior;
@@ -165,6 +168,31 @@ public sealed class DotRocksDataReader
         int length
     )
     {
+        if (
+            WideRow is not null
+            && GetFieldType(ordinal) == typeof(byte[])
+            && PositionField(ordinal) is { Materialized: false } field
+        )
+        {
+            if (buffer is null)
+            {
+                return field.Length;
+            }
+            ArgumentOutOfRangeException.ThrowIfNegative(dataOffset);
+            ArgumentOutOfRangeException.ThrowIfNegative(bufferOffset);
+            ArgumentOutOfRangeException.ThrowIfNegative(length);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(bufferOffset, buffer.Length);
+            return CompleteRead(
+                AccessFieldAsync(
+                    ordinal,
+                    FieldOperation.Copy,
+                    false,
+                    CancellationToken.None,
+                    dataOffset,
+                    buffer.AsMemory(bufferOffset, Math.Min(length, buffer.Length - bufferOffset))
+                )
+            );
+        }
         byte[] bytes = GetFieldValue<byte[]>(ordinal);
         if (buffer is null)
         {
@@ -195,15 +223,21 @@ public sealed class DotRocksDataReader
     /// Returns the column's bytes as a stream.
     /// </summary>
     /// <remarks>
-    /// The stream reads from the already-materialized field: DotRocks decodes a whole row packet
-    /// at a time, so this is an API-compatibility convenience rather than a way to bound memory
-    /// for a large value. The reader's memory guarantee is per row, not per field. A NULL value
-    /// yields an empty stream, matching the ADO.NET convention.
+    /// With sequential access, a wide row can return a forward-only stream tied to the current
+    /// field. Otherwise the stream reads the materialized bytes. A NULL yields an empty stream.
     /// </remarks>
     /// <param name="ordinal">The zero-based column ordinal.</param>
     /// <returns>A read-only stream over the column's bytes.</returns>
     public override Stream GetStream(int ordinal)
     {
+        if (
+            WideRow is not null
+            && GetFieldType(ordinal) == typeof(byte[])
+            && PositionField(ordinal) is { Materialized: false }
+        )
+        {
+            return new FieldStream(this, ordinal, _rowIndex);
+        }
         object value = GetValue(ordinal);
         if (value is DBNull)
         {
@@ -218,15 +252,25 @@ public sealed class DotRocksDataReader
     /// Returns the column's text as a reader.
     /// </summary>
     /// <remarks>
-    /// Like <see cref="GetStream"/>, this reads from the already-materialized field value. A NULL
-    /// value yields an empty reader.
+    /// With sequential access, wide text fields are decoded incrementally from UTF-8. Dispose
+    /// the text reader before advancing to another column or row. A NULL yields an empty reader.
     /// </remarks>
     /// <param name="ordinal">The zero-based column ordinal.</param>
     /// <returns>A reader over the column's text.</returns>
-    public override TextReader GetTextReader(int ordinal) =>
-        GetValue(ordinal) is DBNull
+    public override TextReader GetTextReader(int ordinal)
+    {
+        if (
+            WideRow is not null
+            && GetFieldType(ordinal) == typeof(string)
+            && PositionField(ordinal) is { Materialized: false }
+        )
+        {
+            return OpenCharacterReader(ordinal);
+        }
+        return GetValue(ordinal) is DBNull
             ? new StringReader(string.Empty)
             : new StringReader(GetString(ordinal));
+    }
 
     /// <inheritdoc />
     public override char GetChar(int ordinal) =>
@@ -241,6 +285,15 @@ public sealed class DotRocksDataReader
         int length
     )
     {
+        if (
+            WideRow is not null
+            && buffer is not null
+            && GetFieldType(ordinal) == typeof(string)
+            && PositionField(ordinal) is { Materialized: false }
+        )
+        {
+            return ReadCharacters(ordinal, dataOffset, buffer, bufferOffset, length);
+        }
         string text = GetString(ordinal);
         if (buffer is null)
         {
@@ -310,7 +363,9 @@ public sealed class DotRocksDataReader
     public override Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(GetFieldValue<T>(ordinal));
+        return WideRow is null
+            ? Task.FromResult(GetFieldValue<T>(ordinal))
+            : ReadFieldAsync<T>(ordinal, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -423,6 +478,21 @@ public sealed class DotRocksDataReader
     {
         ValidateReadableRow();
         ValidateOrdinal(ordinal);
+        if (WideRow is { } field)
+        {
+            if (field.Ordinal != ordinal || !field.Materialized)
+            {
+                CompleteRead(
+                    AccessFieldAsync(
+                        ordinal,
+                        FieldOperation.Materialize,
+                        false,
+                        CancellationToken.None
+                    )
+                );
+            }
+            return UnsupportedDateValue.GetValue(field.Value);
+        }
         object?[] row = _currentRow!;
         return UnsupportedDateValue.GetValue(row[ordinal]);
     }
@@ -445,7 +515,9 @@ public sealed class DotRocksDataReader
     {
         ValidateReadableRow();
         ValidateOrdinal(ordinal);
-        return _currentRow![ordinal] is null or DBNull;
+        return WideRow is null
+            ? _currentRow![ordinal] is null or DBNull
+            : PositionField(ordinal).IsNull;
     }
 
     /// <inheritdoc />
@@ -585,9 +657,10 @@ public sealed class DotRocksDataReader
 
     private bool ReadStreamingRow()
     {
+        ClearCharacterReader();
+        _currentRow = null;
         if (SuppressesRows || IsRowLimitReached)
         {
-            _currentRow = null;
             return false;
         }
 
@@ -630,6 +703,8 @@ public sealed class DotRocksDataReader
 
     private async Task<bool> ReadStreamingRowAsync(CancellationToken cancellationToken)
     {
+        ClearCharacterReader();
+        _currentRow = null;
         // Honor cancellation at entry like the buffered path. A cancelled streaming read leaves
         // the result set partially consumed, so the physical connection is mid-stream and must be
         // discarded rather than returned to the pool. (Mid-flight cancellation during a network
@@ -645,7 +720,6 @@ public sealed class DotRocksDataReader
         // drained when the reader closes, keeping the connection at a clean packet boundary.
         if (SuppressesRows || IsRowLimitReached)
         {
-            _currentRow = null;
             return false;
         }
 
@@ -1062,8 +1136,10 @@ public sealed class DotRocksDataReader
 
     private DotRocksConnection? CompleteClose(bool reusable)
     {
+        ClearCharacterReader();
         _isClosed = true;
         _isConsumed = true;
+        _currentRow = null;
         ReportConnectionCompletion(reusable);
         ReleaseOperationScope();
         return (_behavior & CommandBehavior.CloseConnection) != 0 ? _connection : null;

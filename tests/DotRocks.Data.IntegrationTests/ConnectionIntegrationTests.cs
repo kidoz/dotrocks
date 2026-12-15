@@ -17,6 +17,56 @@ public sealed class ConnectionIntegrationTests
     private static readonly string TransactionDatabaseName =
         StarRocksIntegrationDatabaseFixture.TransactionDatabaseName;
 
+    [Theory]
+    [InlineData(DotRocksParameterMode.Auto)]
+    [InlineData(DotRocksParameterMode.ServerPrepared)]
+    public async Task SequentialAccess_PartialFieldReadKeepsConnectionUsable(
+        DotRocksParameterMode mode
+    )
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        var token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.ParameterMode = mode;
+        if (mode == DotRocksParameterMode.ServerPrepared)
+        {
+            command.CommandText = "SELECT CAST(7 AS INT), repeat('ab', ?), CAST(12 AS INT)";
+        }
+        else
+        {
+            command.CommandText = "SELECT CAST(7 AS INT), repeat('ab', @count), CAST(12 AS INT)";
+        }
+        command.Parameters.Add(new DotRocksParameter { ParameterName = "count", Value = 32768 });
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            using var reader = await command
+                .ExecuteReaderAsync(CommandBehavior.SequentialAccess, token)
+                .ConfigureAwait(true);
+            Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+            Assert.Equal(7, reader.GetInt32(0));
+            using var text = reader.GetTextReader(1);
+            var prefix = new char[4];
+            Assert.Equal(
+                4,
+                await text.ReadBlockAsync(prefix.AsMemory(), token).ConfigureAwait(true)
+            );
+            Assert.Equal("abab", new string(prefix));
+            if (attempt == 1)
+            {
+                Assert.Equal(
+                    12,
+                    await reader.GetFieldValueAsync<int>(2, token).ConfigureAwait(true)
+                );
+                Assert.False(await reader.ReadAsync(token).ConfigureAwait(true));
+            }
+        }
+        using var next = connection.CreateCommand();
+        next.CommandText = "SELECT CAST(42 AS INT)";
+        Assert.Equal(42, await next.ExecuteScalarAsync(token).ConfigureAwait(true));
+    }
+
     [Fact]
     public async Task OpenAsync_AuthenticatesAgainstStarRocks()
     {
