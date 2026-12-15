@@ -275,7 +275,11 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
     public override string GetString(int ordinal) => GetFieldValue<string>(ordinal);
 
     /// <inheritdoc />
-    public override bool IsDBNull(int ordinal) => GetValue(ordinal) is DBNull;
+    public override bool IsDBNull(int ordinal)
+    {
+        EnsureCurrentRow();
+        return ArrowValueConverter.IsNull(_currentBatch!.Column(ordinal), _rowIndex);
+    }
 
     /// <inheritdoc />
     public override Task<bool> IsDBNullAsync(int ordinal, CancellationToken cancellationToken)

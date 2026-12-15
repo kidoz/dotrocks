@@ -10,6 +10,15 @@ internal static class ArrowValueConverter
 {
     private const int MaxSystemDecimalPrecision = 28;
 
+    // A valid dictionary index can itself point at a null value.
+    public static bool IsNull(IArrowArray array, int index) =>
+        array.IsNull(index)
+        || array is NullArray
+        || (
+            array is DictionaryArray dictionary
+            && IsNull(dictionary.Dictionary, GetDictionaryIndex(dictionary, index))
+        );
+
     public static object GetValue(IArrowArray array, int index)
     {
         if (array.IsNull(index))
@@ -63,7 +72,7 @@ internal static class ArrowValueConverter
             ),
             FixedSizeListArray value => GetFixedSizeList(value, index),
             StructArray value => GetStruct(value, index),
-            DictionaryArray value => GetDictionaryValue(value, index),
+            DictionaryArray value => GetValue(value.Dictionary, GetDictionaryIndex(value, index)),
             _ => throw new NotSupportedException(
                 $"Arrow type '{array.Data.DataType.Name}' is not supported by the ADO.NET reader."
             ),
@@ -194,11 +203,10 @@ internal static class ArrowValueConverter
         return result;
     }
 
-    private static object GetDictionaryValue(DictionaryArray array, int index)
+    private static int GetDictionaryIndex(DictionaryArray array, int index)
     {
         object physicalIndex = GetValue(array.Indices, index);
-        int dictionaryIndex = Convert.ToInt32(physicalIndex, CultureInfo.InvariantCulture);
-        return GetValue(array.Dictionary, dictionaryIndex);
+        return Convert.ToInt32(physicalIndex, CultureInfo.InvariantCulture);
     }
 
     private static object? NormalizeNestedValue(object value) => value is DBNull ? null : value;

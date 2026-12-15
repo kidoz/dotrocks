@@ -16,6 +16,55 @@ namespace DotRocks.FlightSql.Tests;
 public sealed class DotRocksFlightSqlDataReaderTests
 {
     [Fact]
+    public async Task IsDBNullAsync_ResolvesNullDictionaryEntriesAndIndices()
+    {
+        var type = new DictionaryType(Int32Type.Default, StringType.Default, false);
+        var schema = new Schema([new Field("value", type, true)], null);
+        using var indices = new Int32Array.Builder().Append(0).Append(1).AppendNull().Build();
+        using var values = new StringArray.Builder().Append("text").AppendNull().Build();
+        using var dictionary = new DictionaryArray(type, indices, values);
+        using var batch = new RecordBatch(schema, [dictionary], 3);
+        var result = new DotRocksFlightSqlResult(schema, 3, -1, true, _ => SingleBatch(batch));
+        await using var reader = new DotRocksFlightSqlDataReader(result);
+        var token = TestContext.Current.CancellationToken;
+        foreach (bool expected in new[] { false, true, true })
+        {
+            Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+            Assert.Equal(expected, await reader.IsDBNullAsync(0, token).ConfigureAwait(true));
+        }
+    }
+
+    [Theory]
+    [InlineData(65536)]
+    [InlineData(1048576)]
+    public async Task IsDBNullAsync_DoesNotMaterializeBinaryValues(int size)
+    {
+        byte[] payload = new byte[size];
+        var schema = new Schema([new Field("payload", BinaryType.Default, false)], null);
+        using var payloads = new BinaryArray.Builder().Append(payload).Build();
+        using var batch = new RecordBatch(schema, [payloads], 1);
+        var result = new DotRocksFlightSqlResult(schema, 1, -1, true, _ => SingleBatch(batch));
+        await using var reader = new DotRocksFlightSqlDataReader(result);
+        Assert.True(
+            await reader.ReadAsync(TestContext.Current.CancellationToken).ConfigureAwait(true)
+        );
+        var token = TestContext.Current.CancellationToken;
+        Assert.False(await reader.IsDBNullAsync(0, token).ConfigureAwait(true));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        int count = 0;
+        for (int i = 0; i < 10; i++)
+        {
+            if (await reader.IsDBNullAsync(0, token).ConfigureAwait(true))
+            {
+                count++;
+            }
+        }
+        long delta = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(0, count);
+        Assert.True(delta < 4096, $"Allocated {delta} bytes");
+    }
+
+    [Fact]
     public async Task ReadAsync_MaterializesPrimitiveValuesAndNulls()
     {
         var schema = new Schema(
