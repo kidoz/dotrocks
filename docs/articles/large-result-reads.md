@@ -152,7 +152,9 @@ Consume all rows when connection reuse matters.
 
 `DotRocksBatch` buffers all result sets before returning its reader. Its memory use grows with
 the total rows in the batch; use separate streaming commands for large results. Batch execution
-does not currently emit the individual-command activity and metrics.
+does not currently emit the individual-command activity and metrics. `SingleResult` exposes
+the first result set and `SingleRow` exposes at most its first row. Both flags still execute
+all commands in the batch.
 
 ## Date and parameter boundaries
 

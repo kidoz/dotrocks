@@ -102,8 +102,8 @@ public sealed partial class DotRocksDataReader
             ? _bufferedResults[_bufferedIndex]
             : null;
 
-    // SchemaOnly surfaces column metadata but no rows; SingleRow surfaces at most one row per
-    // result set. Rows the server sends beyond these limits are drained when the reader closes so
+    // SchemaOnly surfaces column metadata but no rows; SingleRow surfaces at most one row from
+    // the first result set. Rows the server sends beyond these limits are drained when the reader closes so
     // the connection is left at a clean packet boundary.
     private bool SuppressesRows => (_behavior & CommandBehavior.SchemaOnly) != 0;
 
@@ -550,7 +550,11 @@ public sealed partial class DotRocksDataReader
 
         // Only buffered batches expose multiple result sets; the streaming single-command path
         // has exactly one. Advancing resets row positioning and re-points the column metadata.
-        if (_bufferedResults is null || _bufferedIndex + 1 >= _bufferedResults.Count)
+        if (
+            (_behavior & (CommandBehavior.SingleResult | CommandBehavior.SingleRow)) != 0
+            || _bufferedResults is null
+            || _bufferedIndex + 1 >= _bufferedResults.Count
+        )
         {
             return false;
         }

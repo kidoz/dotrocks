@@ -12,6 +12,35 @@ namespace DotRocks.Protocol.Tests.DataReader;
 
 public sealed class DotRocksDataReaderTests
 {
+    [Theory]
+    [InlineData(CommandBehavior.SingleRow)]
+    [InlineData(CommandBehavior.SingleResult)]
+    public void NextResult_SingleRowOrSingleResultHidesLaterBatchResults(CommandBehavior behavior)
+    {
+        using var reader = new DotRocksDataReader(
+            new[]
+            {
+                QueryResult.FromRows(
+                    [Column("a")],
+                    [
+                        ["1"],
+                    ]
+                ),
+                QueryResult.FromRows(
+                    [Column("b")],
+                    [
+                        ["2"],
+                    ]
+                ),
+            },
+            connection: null,
+            behavior: behavior
+        );
+        Assert.True(reader.Read());
+        Assert.False(reader.Read());
+        Assert.False(reader.NextResult());
+    }
+
     [Fact]
     public void Read_ExposesTextValuesAndNulls()
     {
