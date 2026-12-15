@@ -67,7 +67,7 @@ applies to the entire row. Batches retain their buffered behavior.
 `CommandTimeout` applies to **each row fetch**, re-armed as the reader advances. A stalled
 server fails the read; a legitimately long scan that keeps producing rows is not cut off by
 one total budget. Sequential field reads also re-arm the timeout for each fetch.
-`CommandTimeout = 0` disables it entirely, as elsewhere in ADO.NET.
+Command and batch timeout values range from 0 to 4,294,967 seconds. Zero disables the timer.
 
 `DbCommand.Cancel()` works while rows are being read, and the token passed to `ReadAsync`
 cancels an in-flight fetch. A timed-out or cancelled read leaves the connection mid-stream, so

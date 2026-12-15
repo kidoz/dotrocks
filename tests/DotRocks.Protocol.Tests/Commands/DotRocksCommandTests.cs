@@ -59,6 +59,17 @@ public sealed class DotRocksCommandTests
     }
 
     [Fact]
+    public void CommandAndBatchTimeout_RejectValuesAboveTimerLimit()
+    {
+        using var command = new DotRocksCommand { CommandTimeout = 4_294_967 };
+        using var batch = new DotRocksBatch { Timeout = 4_294_967 };
+        Assert.Throws<ArgumentOutOfRangeException>(() => command.CommandTimeout = 4_294_968);
+        Assert.Throws<ArgumentOutOfRangeException>(() => batch.Timeout = 4_294_968);
+        Assert.Equal(4_294_967, command.CommandTimeout);
+        Assert.Equal(4_294_967, batch.Timeout);
+    }
+
+    [Fact]
     public void CommandTimeout_RejectsNegativeValues()
     {
         using var command = new DotRocksCommand();

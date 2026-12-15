@@ -65,6 +65,10 @@ public sealed class DotRocksCommand : DbCommand
         set
         {
             ArgumentOutOfRangeException.ThrowIfNegative(value);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(
+                value,
+                DotRocksConnectionOptions.MaximumTimerSeconds
+            );
             field = value;
         }
     } = 30;

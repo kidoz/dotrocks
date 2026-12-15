@@ -60,6 +60,29 @@ public sealed partial class FlightSqlTransportTests
             .ConfigureAwait(true);
     }
 
+    [Fact]
+    public async Task CommandTimeout_InvalidValueLeavesCommandUsable()
+    {
+        await WithQueryCommandAsync(
+                async (command, ct) =>
+                {
+                    command.CommandTimeout = 0;
+                    Assert.Equal(0, command.CommandTimeout);
+                    command.CommandTimeout = 4_294_967;
+                    Assert.Throws<ArgumentOutOfRangeException>(() =>
+                        command.CommandTimeout = 4_294_968
+                    );
+                    Assert.Equal(4_294_967, command.CommandTimeout);
+                    command.CommandTimeout = 30;
+                    await using var reader = await command
+                        .ExecuteReaderAsync(ct)
+                        .ConfigureAwait(true);
+                    Assert.True(await reader.ReadAsync(ct).ConfigureAwait(true));
+                }
+            )
+            .ConfigureAwait(true);
+    }
+
     [Theory]
     [InlineData(true, true)]
     [InlineData(false, true)]

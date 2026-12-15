@@ -61,6 +61,10 @@ public sealed class DotRocksFlightSqlCommand : DbCommand
         set
         {
             ArgumentOutOfRangeException.ThrowIfNegative(value);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(
+                value,
+                DotRocksConnectionOptions.MaximumTimerSeconds
+            );
             field = value;
         }
     } = 30;
@@ -490,31 +494,29 @@ public sealed class DotRocksFlightSqlCommand : DbCommand
             cancellationToken
         );
 
-        // The source is published together with the executing flag so that Cancel() cannot observe
-        // an execution that has started but has no cancellation source yet.
-        lock (_executionSync)
+        int seconds = CommandTimeout;
+        TimeSpan commandTimeout =
+            seconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(seconds);
+        try
         {
-            if (_executing)
+            source.CancelAfter(commandTimeout);
+            // Publish only a fully configured source so a failed setup leaves the command reusable.
+            lock (_executionSync)
             {
-                source.Dispose();
-                throw new InvalidOperationException(
-                    "Concurrent execution of the same Flight SQL command is not supported."
-                );
+                if (_executing)
+                {
+                    throw new InvalidOperationException(
+                        "Concurrent execution of the same Flight SQL command is not supported."
+                    );
+                }
+                _executing = true;
+                _activeCancellation = source;
             }
-
-            _executing = true;
-            _activeCancellation = source;
         }
-
-        TimeSpan? commandTimeout;
-        if (CommandTimeout == 0)
+        catch
         {
-            commandTimeout = Timeout.InfiniteTimeSpan;
-        }
-        else
-        {
-            commandTimeout = TimeSpan.FromSeconds(CommandTimeout);
-            source.CancelAfter(commandTimeout.Value);
+            source.Dispose();
+            throw;
         }
 
         return new ExecutionScope(this, source, commandTimeout);

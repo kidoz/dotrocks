@@ -40,6 +40,10 @@ public sealed class DotRocksBatch : DbBatch
         set
         {
             ArgumentOutOfRangeException.ThrowIfNegative(value);
+            ArgumentOutOfRangeException.ThrowIfGreaterThan(
+                value,
+                DotRocksConnectionOptions.MaximumTimerSeconds
+            );
             _timeout = value;
         }
     }
