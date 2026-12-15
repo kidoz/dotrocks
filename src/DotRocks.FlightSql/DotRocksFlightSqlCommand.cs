@@ -344,6 +344,7 @@ public sealed class DotRocksFlightSqlCommand : DbCommand
                     result,
                     behavior.HasFlag(CommandBehavior.CloseConnection) ? connection : null,
                     operation,
+                    behavior,
                     operation.Token,
                     connection.ClosedSignalToken
                 )

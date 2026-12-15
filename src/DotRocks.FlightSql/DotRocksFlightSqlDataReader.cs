@@ -30,6 +30,8 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
     private bool? _hasRows;
     private int _rowIndex = -1;
     private bool _closed;
+    private bool _singleRow;
+    private bool _finished;
 
     internal DotRocksFlightSqlDataReader(
         DotRocksFlightSqlResult result,
@@ -61,7 +63,7 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
 
     /// <inheritdoc />
     /// <remarks>
-    /// A reader created by a command has already fetched its first batch, so this reports the
+    /// Unless only metadata was requested, a command fetches the first batch. This reports the
     /// actual result even when the server does not declare a record count.
     /// </remarks>
     public override bool HasRows => _hasRows ?? _result.TotalRecords is null or > 0;
@@ -90,6 +92,24 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
     {
         ObjectDisposedException.ThrowIf(_closed, this);
         cancellationToken.ThrowIfCancellationRequested();
+        if (_finished)
+        {
+            return false;
+        }
+        if (_singleRow && _rowIndex >= 0)
+        {
+            _finished = true;
+            try
+            {
+                await ReleaseBatchesAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                CompleteExecution();
+            }
+            return false;
+        }
+
         _batches ??= _result
             .ReadRecordBatchesAsync(_streamCancellation.Token)
             .GetAsyncEnumerator(_streamCancellation.Token);
@@ -131,6 +151,7 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
             throw;
         }
 
+        _finished = true;
         _hasRows ??= false;
         CompleteExecution();
         return false;
@@ -359,7 +380,10 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
     public override IEnumerator GetEnumerator() => new DbEnumerator(this, closeReader: false);
 
     /// <inheritdoc />
-    public override async ValueTask DisposeAsync()
+    public override void Close() => CloseAsync().ConfigureAwait(false).GetAwaiter().GetResult();
+
+    /// <inheritdoc />
+    public override async Task CloseAsync()
     {
         if (_closed)
         {
@@ -369,13 +393,7 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
         _closed = true;
         try
         {
-            ClearChunkCaches();
-            _currentBatch?.Dispose();
-            _currentBatch = null;
-            if (_batches is not null)
-            {
-                await _batches.DisposeAsync().ConfigureAwait(false);
-            }
+            await ReleaseBatchesAsync().ConfigureAwait(false);
         }
         finally
         {
@@ -386,20 +404,26 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
                 await _connectionToClose.CloseAsync().ConfigureAwait(false);
             }
         }
+    }
 
-        await base.DisposeAsync().ConfigureAwait(false);
-        GC.SuppressFinalize(this);
+    private async ValueTask ReleaseBatchesAsync()
+    {
+        ClearChunkCaches();
+        _currentBatch?.Dispose();
+        _currentBatch = null;
+        if (_batches is { } batches)
+        {
+            _batches = null;
+            await batches.DisposeAsync().ConfigureAwait(false);
+        }
     }
 
     /// <inheritdoc />
-    protected override void Dispose(bool disposing)
+    public override async ValueTask DisposeAsync()
     {
-        if (disposing && !_closed)
-        {
-            DisposeAsync().AsTask().GetAwaiter().GetResult();
-        }
-
-        base.Dispose(disposing);
+        await CloseAsync().ConfigureAwait(false);
+        await base.DisposeAsync().ConfigureAwait(false);
+        GC.SuppressFinalize(this);
     }
 
     /// <summary>
@@ -414,8 +438,9 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
         DotRocksFlightSqlResult result,
         DbConnection? connectionToClose,
         IDisposable? executionScope,
+        CommandBehavior behavior,
         CancellationToken commandCancellationToken,
-        CancellationToken connectionClosedToken = default
+        CancellationToken connectionClosedToken
     )
     {
         var reader = new DotRocksFlightSqlDataReader(
@@ -423,14 +448,26 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
             commandCancellationToken: commandCancellationToken,
             connectionClosedToken: connectionClosedToken
         );
-        try
+        reader._singleRow = (behavior & CommandBehavior.SingleRow) != 0;
+        if ((behavior & CommandBehavior.SchemaOnly) != 0)
         {
-            await reader.PrimeAsync().ConfigureAwait(false);
+            // Discovery supplied the schema. Do not start a DoGet stream for a metadata-only reader.
+            reader._hasRows = false;
+            reader._finished = true;
+            executionScope?.Dispose();
+            executionScope = null;
         }
-        catch
+        else
         {
-            await reader.DisposeAsync().ConfigureAwait(false);
-            throw;
+            try
+            {
+                await reader.PrimeAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+                await reader.DisposeAsync().ConfigureAwait(false);
+                throw;
+            }
         }
 
         reader._connectionToClose = connectionToClose;

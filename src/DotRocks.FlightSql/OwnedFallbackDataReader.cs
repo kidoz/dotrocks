@@ -120,7 +120,7 @@ internal sealed class OwnedFallbackDataReader : DbDataReader
     public override Task<bool> ReadAsync(CancellationToken cancellationToken) =>
         _reader.ReadAsync(cancellationToken);
 
-    public override async ValueTask DisposeAsync()
+    public override async Task CloseAsync()
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
@@ -147,14 +147,18 @@ internal sealed class OwnedFallbackDataReader : DbDataReader
                 }
             }
         }
+    }
 
+    public override async ValueTask DisposeAsync()
+    {
+        await CloseAsync().ConfigureAwait(false);
         await base.DisposeAsync().ConfigureAwait(false);
         GC.SuppressFinalize(this);
     }
 
-    protected override void Dispose(bool disposing)
+    public override void Close()
     {
-        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
         {
             try
             {
@@ -174,7 +178,5 @@ internal sealed class OwnedFallbackDataReader : DbDataReader
                 }
             }
         }
-
-        base.Dispose(disposing);
     }
 }

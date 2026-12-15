@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Net;
@@ -31,6 +32,131 @@ namespace DotRocks.FlightSql.Tests;
 )]
 public sealed partial class FlightSqlTransportTests
 {
+    [Theory]
+    [InlineData(CommandBehavior.SchemaOnly, 0)]
+    [InlineData(CommandBehavior.SingleRow, 1)]
+    [InlineData(CommandBehavior.Default, 2)]
+    [InlineData(CommandBehavior.SingleRow | CommandBehavior.SchemaOnly, 0)]
+    public async Task ExecuteReaderAsync_RespectsRowLimits(CommandBehavior behavior, int expected)
+    {
+        await WithQueryCommandAsync(
+                async (command, ct) =>
+                {
+                    await using var reader = await command
+                        .ExecuteReaderAsync(behavior, ct)
+                        .ConfigureAwait(true);
+                    Assert.Equal(1, reader.FieldCount);
+                    Assert.Equal(expected != 0, reader.HasRows);
+                    int rows = 0;
+                    while (await reader.ReadAsync(ct).ConfigureAwait(true))
+                    {
+                        rows++;
+                    }
+                    Assert.Equal(expected, rows);
+                    Assert.False(await reader.ReadAsync(ct).ConfigureAwait(true));
+                    Assert.Throws<InvalidOperationException>(() => reader.GetValue(0));
+                }
+            )
+            .ConfigureAwait(true);
+    }
+
+    [Theory]
+    [InlineData(true, true)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(false, false)]
+    [SuppressMessage(
+        "Usage",
+        "CA1849:Call async methods when in an async method",
+        Justification = "Exercise both reader close APIs."
+    )]
+    public async Task ReaderClose_ReleasesCommandAndHonorsCloseConnection(
+        bool asyncClose,
+        bool closeConnection
+    )
+    {
+        await WithQueryCommandAsync(
+                async (command, ct) =>
+                {
+                    var behavior = closeConnection
+                        ? CommandBehavior.CloseConnection
+                        : CommandBehavior.Default;
+                    await using var reader = await command
+                        .ExecuteReaderAsync(behavior, ct)
+                        .ConfigureAwait(true);
+                    if (asyncClose)
+                    {
+                        await reader.CloseAsync().ConfigureAwait(true);
+                    }
+                    else
+                    {
+                        reader.Close();
+                    }
+                    Assert.True(reader.IsClosed);
+                    Assert.Equal(
+                        closeConnection ? ConnectionState.Closed : ConnectionState.Open,
+                        command.Connection!.State
+                    );
+                    await reader.CloseAsync().ConfigureAwait(true);
+                    if (!closeConnection)
+                    {
+                        Assert.Equal(1, await command.ExecuteScalarAsync(ct).ConfigureAwait(true));
+                    }
+                }
+            )
+            .ConfigureAwait(true);
+    }
+
+    [Fact]
+    public async Task FallbackReader_CloseReleasesCommandOnce()
+    {
+        using var table = new DataTable
+        {
+            Locale = System.Globalization.CultureInfo.InvariantCulture,
+        };
+        await using var inner = table.CreateDataReader();
+        await using var command = new DotRocksCommand();
+        using var scope = new MemoryStream();
+        int releases = 0;
+        await using var wrapper = new OwnedFallbackDataReader(
+            inner,
+            command,
+            scope,
+            null,
+            _ => releases++
+        );
+        await wrapper.CloseAsync().ConfigureAwait(true);
+        await wrapper.CloseAsync().ConfigureAwait(true);
+        Assert.True(wrapper.IsClosed);
+        Assert.True(inner.IsClosed);
+        Assert.Equal(1, releases);
+    }
+
+    private static async Task WithQueryCommandAsync(
+        Func<DotRocksFlightSqlCommand, CancellationToken, Task> run
+    )
+    {
+        using IHost host = CreateHost();
+        CancellationToken ct = TestContext.Current.CancellationToken;
+        await host.StartAsync(ct).ConfigureAwait(true);
+        try
+        {
+            var options = new DotRocksFlightSqlOptions(GetServerAddress(host), "root", "secret")
+            {
+                AllowInsecureTransport = true,
+            };
+            await using var connection = new DotRocksFlightSqlDbConnection(options);
+            await connection.OpenAsync(ct).ConfigureAwait(true);
+            await using var command = connection.CreateCommand();
+            command.CommandText = "SELECT value FROM test";
+            await run(command, ct).ConfigureAwait(true);
+        }
+        finally
+        {
+            await host.StopAsync(ct).ConfigureAwait(true);
+        }
+    }
+
     [Fact]
     public async Task ExecuteQueryAsync_StreamsRecordBatchesWithAuthorization()
     {
@@ -316,7 +442,7 @@ public sealed partial class FlightSqlTransportTests
             await Assert
                 .ThrowsAnyAsync<OperationCanceledException>(() => pendingExecute)
                 .ConfigureAwait(true);
-            Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+            Assert.Equal(ConnectionState.Closed, connection.State);
 
             // Reopening gives the next session its own signal.
             await connection.OpenAsync(cancellationToken).ConfigureAwait(true);
@@ -816,7 +942,7 @@ public sealed partial class FlightSqlTransportTests
 
             await connection.CloseAsync().ConfigureAwait(true);
 
-            Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+            Assert.Equal(ConnectionState.Closed, connection.State);
             Assert.Equal("EndTransaction", GetQueryCapture(host).LastAction);
             Assert.Equal(2, GetQueryCapture(host).LastEndTransactionAction);
         }

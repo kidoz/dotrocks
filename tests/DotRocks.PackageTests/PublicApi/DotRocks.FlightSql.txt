@@ -31,7 +31,6 @@ public sealed class DotRocks.FlightSql.DotRocksFlightSqlDataReader System.Data.C
   public property System.Object Item { get; }
   public property System.Object Item { get; }
   public property System.Int32 RecordsAffected { get; }
-  protected virtual method System.Void Dispose(System.Boolean disposing)
   public virtual method System.Boolean GetBoolean(System.Int32 ordinal)
   public virtual method System.Boolean IsDBNull(System.Int32 ordinal)
   public virtual method System.Boolean NextResult()
@@ -56,11 +55,13 @@ public sealed class DotRocks.FlightSql.DotRocksFlightSqlDataReader System.Data.C
   public virtual method System.String GetDataTypeName(System.Int32 ordinal)
   public virtual method System.String GetName(System.Int32 ordinal)
   public virtual method System.String GetString(System.Int32 ordinal)
+  public virtual method System.Threading.Tasks.Task CloseAsync()
   public virtual method System.Threading.Tasks.Task<System.Boolean> IsDBNullAsync(System.Int32 ordinal, System.Threading.CancellationToken cancellationToken)
   public virtual method System.Threading.Tasks.Task<System.Boolean> NextResultAsync(System.Threading.CancellationToken cancellationToken)
   public virtual method System.Threading.Tasks.Task<System.Boolean> ReadAsync(System.Threading.CancellationToken cancellationToken)
   public virtual method System.Threading.Tasks.ValueTask DisposeAsync()
   public virtual method System.Type GetFieldType(System.Int32 ordinal)
+  public virtual method System.Void Close()
   public virtual method T GetFieldValue<T>(System.Int32 ordinal)
   public virtual method Task<T> GetFieldValueAsync<T>(System.Int32 ordinal, System.Threading.CancellationToken cancellationToken)
 

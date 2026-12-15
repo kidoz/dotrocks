@@ -139,7 +139,13 @@ execution, so a configured MySQL-protocol fallback can still take over when the 
 unreachable.
 
 `ExecuteReaderAsync` fetches the first record batch before returning, so `HasRows` reflects the
-real result even though StarRocks does not declare a record count.
+real result even though StarRocks does not declare a record count. With
+`CommandBehavior.SchemaOnly`, the native Flight reader uses the discovery schema and skips
+the batch fetch. `HasRows` and `ReadAsync` then return false. `SingleRow` exposes at most one row.
+
+Calling `Close()` or `CloseAsync()` on the reader releases the stream and command on both
+Flight and fallback paths. With `CommandBehavior.CloseConnection` it also closes the
+connection. Prefer `await using` to release the reader even if a read throws.
 
 Closing the connection also stops a reader it left open: the reader's Flight stream, and with it the
 query the server is still running, is cancelled, and a read that was waiting for rows fails with

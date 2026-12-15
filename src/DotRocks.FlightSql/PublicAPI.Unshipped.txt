@@ -61,6 +61,8 @@ override DotRocks.FlightSql.DotRocksFlightSqlCommand.Prepare() -> void
 override DotRocks.FlightSql.DotRocksFlightSqlCommand.PrepareAsync(System.Threading.CancellationToken cancellationToken = default(System.Threading.CancellationToken)) -> System.Threading.Tasks.Task!
 override DotRocks.FlightSql.DotRocksFlightSqlCommand.UpdatedRowSource.get -> System.Data.UpdateRowSource
 override DotRocks.FlightSql.DotRocksFlightSqlCommand.UpdatedRowSource.set -> void
+override DotRocks.FlightSql.DotRocksFlightSqlDataReader.Close() -> void
+override DotRocks.FlightSql.DotRocksFlightSqlDataReader.CloseAsync() -> System.Threading.Tasks.Task!
 override DotRocks.FlightSql.DotRocksFlightSqlDataReader.Depth.get -> int
 override DotRocks.FlightSql.DotRocksFlightSqlDataReader.DisposeAsync() -> System.Threading.Tasks.ValueTask
 override DotRocks.FlightSql.DotRocksFlightSqlDataReader.FieldCount.get -> int
