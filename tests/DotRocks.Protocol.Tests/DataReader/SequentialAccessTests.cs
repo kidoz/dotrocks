@@ -1,6 +1,8 @@
 using System.Data;
+using System.Net.Sockets;
 using System.Text;
 using DotRocks.Data;
+using DotRocks.Data.Pooling;
 using DotRocks.Data.Protocol.Framing;
 using DotRocks.Data.Protocol.Results;
 using DotRocks.Data.Protocol.Serialization;
@@ -235,13 +237,18 @@ public sealed class SequentialAccessTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task InterruptedFieldRead_RetiresTheConnection(bool cancel)
+    [InlineData("cancel")]
+    [InlineData("timeout")]
+    [InlineData("disconnect")]
+    public async Task InterruptedFieldRead_RetiresTheConnectionAndUnblocksWaiter(string fault)
     {
-        var token = TestContext.Current.CancellationToken;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+            TestContext.Current.CancellationToken
+        );
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        var token = deadline.Token;
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        using var server = FakeStarRocksServer.Start(async stream =>
+        async Task StallAsync(NetworkStream stream)
         {
             await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
             var request = new PacketReader(stream);
@@ -267,14 +274,28 @@ public sealed class SequentialAccessTests
             prefix[6] = 0xc3;
             await stream.WriteAsync(prefix, token).ConfigureAwait(true);
             await release.Task.WaitAsync(token).ConfigureAwait(true);
-        });
+        }
+
+        async Task RecoverAsync(NetworkStream stream)
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            await FakeStarRocksServer
+                .ReadCommandAndReplyResultSetAsync(stream, "42")
+                .ConfigureAwait(true);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], token).ConfigureAwait(true));
+        }
+
+        using var server = FakeStarRocksServer.Start(StallAsync, RecoverAsync);
+        string connectionString = server.ConnectionString + ";Pooling=true;Maximum Pool Size=1";
+        var options = DotRocksConnectionOptions.Parse(connectionString);
+        var pool = DotRocksConnectionPool.GetPool(options);
         try
         {
-            using var connection = new DotRocksConnection(server.ConnectionString);
+            using var connection = new DotRocksConnection(connectionString);
             await connection.OpenAsync(token).ConfigureAwait(true);
             using var command = connection.CreateCommand();
             command.CommandText = "SELECT data FROM test";
-            command.CommandTimeout = cancel ? 10 : 1;
+            command.CommandTimeout = fault == "timeout" ? 1 : 0;
             using var reader = await command
                 .ExecuteReaderAsync(CommandBehavior.SequentialAccess, token)
                 .ConfigureAwait(true);
@@ -283,7 +304,11 @@ public sealed class SequentialAccessTests
             using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(token);
             Task read = field.ReadAsync(new byte[32 * 1024], cancellation.Token).AsTask();
             Assert.False(read.IsCompleted);
-            if (cancel)
+            using var waiter = new DotRocksConnection(connectionString);
+            Task opening = waiter.OpenAsync(token);
+            Assert.False(opening.IsCompleted);
+            Assert.Equal(1, pool.ActiveLeaseCount);
+            if (fault == "cancel")
             {
                 await cancellation.CancelAsync().ConfigureAwait(true);
                 await Assert
@@ -292,16 +317,42 @@ public sealed class SequentialAccessTests
             }
             else
             {
+                if (fault == "disconnect")
+                {
+                    release.SetResult();
+                }
                 var error = await Assert
                     .ThrowsAsync<DotRocksException>(() => read)
                     .ConfigureAwait(true);
-                Assert.Contains("timed out", error.Message, StringComparison.OrdinalIgnoreCase);
+                Assert.True(error.IsTransient);
+                if (fault == "timeout")
+                {
+                    Assert.Contains("timed out", error.Message, StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    Assert.DoesNotContain(
+                        "timed out",
+                        error.Message,
+                        StringComparison.OrdinalIgnoreCase
+                    );
+                }
             }
             Assert.Equal(ConnectionState.Closed, connection.State);
+            release.TrySetResult();
+            await opening.ConfigureAwait(true);
+            Assert.Equal(2, server.ConnectionCount);
+            using var probe = waiter.CreateCommand();
+            probe.CommandText = "SELECT 42";
+            Assert.Equal("42", await probe.ExecuteScalarAsync(token).ConfigureAwait(true));
+            await waiter.CloseAsync().ConfigureAwait(true);
+            Assert.Equal(0, pool.ActiveLeaseCount);
+            Assert.Equal(1, pool.IdleCount);
         }
         finally
         {
             release.TrySetResult();
+            DotRocksConnectionPool.Clear(options);
         }
     }
 

@@ -3,6 +3,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using DotRocks.Data.Pooling;
 using Xunit;
 
 namespace DotRocks.Data.IntegrationTests;
@@ -16,6 +17,92 @@ public sealed class ConnectionIntegrationTests
     // Per-run Guid-suffixed database owned (and dropped) by StarRocksIntegrationDatabaseFixture.
     private static readonly string TransactionDatabaseName =
         StarRocksIntegrationDatabaseFixture.TransactionDatabaseName;
+
+    [Fact]
+    public async Task SequentialAccess_StreamsWideRowsThroughContendedPool()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        const int workers = 8;
+        const int rows = 128;
+        const int fieldLength = 65536;
+        const int payloadBytes = workers * rows * fieldLength;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(
+            TestContext.Current.CancellationToken
+        );
+        deadline.CancelAfter(TimeSpan.FromSeconds(60));
+        var token = deadline.Token;
+        string connectionString = BuildPoolingConnectionString(maximumPoolSize: 2);
+        var options = DotRocksConnectionOptions.Parse(connectionString);
+        DotRocksConnectionPool.Clear(options);
+        try
+        {
+            var pool = DotRocksConnectionPool.GetPool(options);
+            // Occupy both slots until every worker has queued an open.
+            using var first = new DotRocksConnection(connectionString);
+            using var second = new DotRocksConnection(connectionString);
+            await first.OpenAsync(token).ConfigureAwait(true);
+            await second.OpenAsync(token).ConfigureAwait(true);
+            long before = GC.GetTotalAllocatedBytes(precise: true);
+            Task[] reads = [.. Enumerable.Range(0, workers).Select(_ => StreamRowsAsync())];
+            bool queued = reads.All(task => !task.IsCompleted) && pool.ActiveLeaseCount == 2;
+            await first.CloseAsync().ConfigureAwait(true);
+            await second.CloseAsync().ConfigureAwait(true);
+            await Task.WhenAll(reads).ConfigureAwait(true);
+            long allocated = GC.GetTotalAllocatedBytes(precise: true) - before;
+            Assert.True(queued);
+            Assert.Equal(0, pool.ActiveLeaseCount);
+            Assert.Equal(2, pool.IdleCount);
+            // Includes async I/O and the test runner. Even one byte[] per field exceeds this.
+            TestContext.Current.TestOutputHelper!.WriteLine(
+                $"Streamed {payloadBytes} bytes, allocated {allocated} bytes."
+            );
+            Assert.True(allocated < payloadBytes / 2, $"Allocated {allocated} bytes.");
+        }
+        finally
+        {
+            DotRocksConnectionPool.Clear(options);
+        }
+
+        async Task StreamRowsAsync()
+        {
+            using var connection = new DotRocksConnection(connectionString);
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            using var command = connection.CreateCommand();
+            command.CommandText = """
+                SELECT CAST(generate_series AS INT) AS n,
+                       repeat(if(generate_series % 2 = 0, 'a', 'b'), @length)
+                FROM TABLE(generate_series(1, @rows)) ORDER BY n
+                """;
+            command.Parameters.Add(
+                new DotRocksParameter { ParameterName = "length", Value = fieldLength }
+            );
+            command.Parameters.Add(new DotRocksParameter { ParameterName = "rows", Value = rows });
+            using var reader = await command
+                .ExecuteReaderAsync(CommandBehavior.SequentialAccess, token)
+                .ConfigureAwait(true);
+            var buffer = new char[4096];
+            for (int row = 1; row <= rows; row++)
+            {
+                Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+                Assert.Equal(row, reader.GetInt32(0));
+                using var text = reader.GetTextReader(1);
+                int count = 0;
+                int read;
+                while (
+                    (read = await text.ReadAsync(buffer.AsMemory(), token).ConfigureAwait(true)) > 0
+                )
+                {
+                    if (buffer.AsSpan(0, read).ContainsAnyExcept(row % 2 == 0 ? 'a' : 'b'))
+                    {
+                        Assert.Fail($"Unexpected contents at row {row}, offset {count}.");
+                    }
+                    count += read;
+                }
+                Assert.Equal(fieldLength, count);
+            }
+            Assert.False(await reader.ReadAsync(token).ConfigureAwait(true));
+        }
+    }
 
     [Theory]
     [InlineData(DotRocksParameterMode.Auto)]
