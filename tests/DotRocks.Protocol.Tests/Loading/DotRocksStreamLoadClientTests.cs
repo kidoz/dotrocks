@@ -16,6 +16,59 @@ namespace DotRocks.Protocol.Tests.Loading;
 
 public sealed class DotRocksStreamLoadClientTests
 {
+    [Fact]
+    public async Task TransactionCommit_RejectsConcurrentCompletionBeforeDispatch()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var paths = new ConcurrentQueue<string>();
+        using var handler = new RecordingHandler(
+            async (request, ct) =>
+            {
+                string path = request.RequestUri!.AbsolutePath;
+                paths.Enqueue(path);
+                if (path.EndsWith("/commit", StringComparison.Ordinal))
+                {
+                    entered.SetResult();
+                    await release.Task.WaitAsync(ct).ConfigureAwait(true);
+                }
+                return TransactionResponse();
+            }
+        );
+        using var http = new HttpClient(handler);
+        using var client = CreateClient(http);
+        CancellationToken token = TestContext.Current.CancellationToken;
+        var txn = await client
+            .BeginTransactionAsync(
+                "warehouse",
+                "events",
+                new DotRocksStreamLoadTransactionOptions { Label = "tx_label" },
+                token
+            )
+            .ConfigureAwait(true);
+        await txn.PrepareAsync(token).ConfigureAwait(true);
+        Task commit = txn.CommitAsync(token);
+        await entered.Task.WaitAsync(token).ConfigureAwait(true);
+        try
+        {
+            await Assert
+                .ThrowsAsync<InvalidOperationException>(() => txn.RollbackAsync(token))
+                .ConfigureAwait(true);
+            await Assert
+                .ThrowsAsync<InvalidOperationException>(() => txn.CommitAsync(token))
+                .ConfigureAwait(true);
+        }
+        finally
+        {
+            release.SetResult();
+            await commit.ConfigureAwait(true);
+        }
+        Assert.Equal(
+            ["/api/transaction/begin", "/api/transaction/prepare", "/api/transaction/commit"],
+            paths
+        );
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

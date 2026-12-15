@@ -175,7 +175,9 @@ reject controls, slashes, backslashes, and standalone `.` or `..`.
 For exactly-once ingestion across multiple loads, use a Stream Load transaction:
 `begin → load(s) → prepare → commit`. The transaction is a state machine
 (`Active → Prepared → Committed`, with `RolledBack` / `Failed` / `CompletionInDoubt`
-states). A failed load or prepare still allows rollback; an in-doubt completion cannot be
+states). Await each operation before starting the next one on the same transaction. An
+overlapping call throws `InvalidOperationException` before sending an HTTP request.
+A failed load or prepare still allows rollback; an in-doubt completion cannot be
 retried or rolled back. Other operations on the wrong state throw `InvalidOperationException`.
 
 ```csharp

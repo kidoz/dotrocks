@@ -3,12 +3,14 @@ namespace DotRocks.Data.Loading;
 /// <summary>
 /// Represents an active StarRocks Stream Load transaction.
 /// </summary>
+/// <remarks>Await each operation before starting the next one on this transaction.</remarks>
 public sealed class DotRocksStreamLoadTransaction
 {
     private readonly DotRocksStreamLoadClient _client;
     private readonly string _databaseName;
     private readonly string _defaultTableName;
     private readonly DotRocksStreamLoadTransactionOptions _options;
+    private int _busy;
     private DotRocksStreamLoadTransactionState _state = DotRocksStreamLoadTransactionState.Active;
 
     internal DotRocksStreamLoadTransaction(
@@ -130,6 +132,7 @@ public sealed class DotRocksStreamLoadTransaction
         CancellationToken cancellationToken = default
     )
     {
+        using var operation = new Operation(this);
         EnsureState(DotRocksStreamLoadTransactionState.Active, "prepare");
         try
         {
@@ -159,6 +162,7 @@ public sealed class DotRocksStreamLoadTransaction
         CancellationToken cancellationToken = default
     )
     {
+        using var operation = new Operation(this);
         EnsureState(DotRocksStreamLoadTransactionState.Prepared, "commit");
         return await CompleteAsync(
                 "commit",
@@ -178,6 +182,7 @@ public sealed class DotRocksStreamLoadTransaction
         CancellationToken cancellationToken = default
     )
     {
+        using var operation = new Operation(this);
         if (
             _state
             is not DotRocksStreamLoadTransactionState.Active
@@ -206,6 +211,7 @@ public sealed class DotRocksStreamLoadTransaction
         CancellationToken cancellationToken
     )
     {
+        using var operation = new Operation(this);
         EnsureState(DotRocksStreamLoadTransactionState.Active, "load data");
         options ??= new DotRocksStreamLoadOptions();
         try
@@ -276,6 +282,26 @@ public sealed class DotRocksStreamLoadTransaction
                 or IOException
                 or ObjectDisposedException
                 or DotRocksStreamLoadException { IsTransportFailure: true };
+
+    // Reserve before validation and keep ownership across the HTTP await and the state update.
+    // Rejecting a competing call must never mark the active operation as failed.
+    private readonly struct Operation : IDisposable
+    {
+        private readonly DotRocksStreamLoadTransaction _transaction;
+
+        public Operation(DotRocksStreamLoadTransaction transaction)
+        {
+            if (Interlocked.Exchange(ref transaction._busy, 1) != 0)
+            {
+                throw new InvalidOperationException(
+                    "Another Stream Load transaction operation is in progress."
+                );
+            }
+            _transaction = transaction;
+        }
+
+        public void Dispose() => Volatile.Write(ref _transaction._busy, 0);
+    }
 
     private void EnsureState(DotRocksStreamLoadTransactionState requiredState, string operation)
     {
