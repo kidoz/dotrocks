@@ -1,11 +1,83 @@
+using System.Diagnostics.Metrics;
+using System.Net.Sockets;
 using DotRocks.Data;
+using DotRocks.Data.Diagnostics;
 using DotRocks.Data.Pooling;
+using DotRocks.Protocol.Tests.TestInfrastructure;
 using Xunit;
 
 namespace DotRocks.Protocol.Tests.Pooling;
 
 public sealed class DotRocksConnectionPoolTests
 {
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task LeaseMetricFailure_ReleasesPermitWithoutRetrying(
+        bool afterOpen,
+        bool disposedListener
+    )
+    {
+        var token = TestContext.Current.CancellationToken;
+        async Task HoldOpenAsync(NetworkStream stream)
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            Assert.Equal(0, await stream.ReadAsync(new byte[1], token).ConfigureAwait(true));
+        }
+        using var server = FakeStarRocksServer.Start(HoldOpenAsync, HoldOpenAsync);
+        string connectionString = server.ConnectionString + ";Pooling=true;Maximum Pool Size=1";
+        var options = DotRocksConnectionOptions.Parse(connectionString);
+        var pool = DotRocksConnectionPool.GetPool(options);
+        try
+        {
+            using var connection = new DotRocksConnection(connectionString);
+            // Meter listeners are process-wide. Only fail this open, never a parallel test.
+            var injecting = new AsyncLocal<bool>();
+            Exception failure = disposedListener
+                ? new ObjectDisposedException("listener")
+                : new InvalidOperationException("Failed to record duration.");
+            int calls = 0;
+            using (var listener = new MeterListener())
+            {
+                listener.SetMeasurementEventCallback<double>(
+                    (_, _, _, _) =>
+                    {
+                        if (injecting.Value)
+                        {
+                            calls++;
+                            throw failure;
+                        }
+                    }
+                );
+                listener.EnableMeasurementEvents(
+                    afterOpen
+                        ? DotRocksTelemetry.ConnectionOpenDuration
+                        : DotRocksTelemetry.PoolLeaseWaitDuration
+                );
+                injecting.Value = true;
+                var error = await Record
+                    .ExceptionAsync(() => connection.OpenAsync(token))
+                    .ConfigureAwait(true);
+                Assert.Same(failure, error);
+            }
+            Assert.Equal(0, pool.ActiveLeaseCount);
+            Assert.Equal(System.Data.ConnectionState.Closed, connection.State);
+            Assert.Equal(1, calls);
+            Assert.Equal(afterOpen ? 1 : 0, server.ConnectionCount);
+
+            await connection.OpenAsync(token).ConfigureAwait(true);
+            Assert.Equal(1, pool.ActiveLeaseCount);
+            await connection.CloseAsync().ConfigureAwait(true);
+            Assert.Equal(0, pool.ActiveLeaseCount);
+            Assert.Equal(1, pool.IdleCount);
+        }
+        finally
+        {
+            DotRocksConnectionPool.Clear(options);
+        }
+    }
+
     [Fact]
     public async Task GetPool_ConcurrentCallsForSameOptions_ReturnOneRegisteredInstance()
     {

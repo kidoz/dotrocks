@@ -125,7 +125,7 @@ internal sealed class DotRocksConnectionPool : IDisposable
             {
                 return await pool.LeaseAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (ObjectDisposedException)
+            catch (ObjectDisposedException) when (pool._isDisposed)
             {
                 // The pool was disposed between selection and lease; loop to a fresh pool.
             }
@@ -139,9 +139,7 @@ internal sealed class DotRocksConnectionPool : IDisposable
         ObjectDisposedException.ThrowIf(_isDisposed, this);
         long waitStart = Stopwatch.GetTimestamp();
         await _leaseGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        DotRocksTelemetry.PoolLeaseWaitDuration.Record(
-            Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds
-        );
+        double waitMilliseconds = Stopwatch.GetElapsedTime(waitStart).TotalMilliseconds;
         try
         {
             // Count this lease and re-check disposal under the gate, after the permit is held. Both
@@ -156,6 +154,9 @@ internal sealed class DotRocksConnectionPool : IDisposable
                 ObjectDisposedException.ThrowIf(_isDisposed, this);
             }
 
+            // Metric listeners run inline and may throw. Keep them outside the lock but
+            // inside the cleanup path for both the active count and the semaphore permit.
+            DotRocksTelemetry.PoolLeaseWaitDuration.Record(waitMilliseconds);
             DotRocksPhysicalConnection? physicalConnection = TryTakeIdleConnection();
             physicalConnection ??= await DotRocksPhysicalConnection
                 .OpenAsync(_options, cancellationToken)

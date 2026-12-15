@@ -14,6 +14,8 @@ version is derived from the release tag at publish time.
   still materialize the requested field, and the logical packet limit still applies.
 
 ### Fixed
+- Release the pool slot when a lease wait or connection open duration listener throws,
+  and propagate the listener failure without retrying it as a pool clear.
 - Reject overlapping operations on the same Stream Load transaction before dispatch.
 - Release Flight SQL and fallback reader resources on explicit close and honor
   `CloseConnection`, `SchemaOnly` and `SingleRow`. Limit batch results under `SingleResult`

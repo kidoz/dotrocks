@@ -239,6 +239,7 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
         );
         DotRocksTelemetryTags.TagConnectionOpen(activity, _options);
         long startTimestamp = Stopwatch.GetTimestamp();
+        bool recordingDuration = false;
         try
         {
             DotRocksConnectionPoolLease lease = await OpenLeaseWithRetryAsync(linked.Token)
@@ -265,12 +266,13 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             {
                 // The lease arrived after Close had nothing to return, so it goes straight back.
                 lease.Return(reusable: true);
-                RecordConnectionOpenDuration(startTimestamp, "success");
-                activity?.SetStatus(ActivityStatusCode.Ok);
-                return;
+            }
+            else
+            {
+                DotRocksTelemetry.ConnectionsOpened.Add(1);
             }
 
-            DotRocksTelemetry.ConnectionsOpened.Add(1);
+            recordingDuration = true;
             RecordConnectionOpenDuration(startTimestamp, "success");
             activity?.SetStatus(ActivityStatusCode.Ok);
         }
@@ -288,7 +290,6 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
                 timedOut ? DotRocksTelemetryTags.ErrorTimeout : errorType,
                 statusCode
             );
-            RecordConnectionOpenDuration(startTimestamp, timedOut ? "timeout" : "error");
 
             // Release this open's own claim and nothing else. A close or a later open that took
             // over in the meantime owns the state and the lease slot, and this open must not
@@ -309,6 +310,12 @@ public sealed class DotRocksConnection : DbConnection, ICloneable
             if (unused is not null)
             {
                 unused.Return(reusable: false);
+            }
+
+            // A failing duration listener must not run again or prevent lease cleanup.
+            if (!recordingDuration)
+            {
+                RecordConnectionOpenDuration(startTimestamp, timedOut ? "timeout" : "error");
             }
 
             if (timedOut && ex is OperationCanceledException)
