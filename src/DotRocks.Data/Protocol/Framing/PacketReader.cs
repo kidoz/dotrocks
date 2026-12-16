@@ -17,13 +17,13 @@ internal sealed partial class PacketReader
 
     public const int DefaultMaxLogicalPayloadLength = 64 * 1024 * 1024;
 
-    // A physical connection lends its window to one command at a time. Only the row
-    // loop reads ahead. Handshake, metadata and sequential field reads stay exact.
+    // A physical connection lends its window to one command at a time. Scalars can read
+    // ahead from the first packet. Public readers keep metadata and sequential reads exact.
     internal Lazy<byte[]>? RowBuffer { get; init; }
     private ReadOnlyMemory<byte> _pending;
     internal bool HasBufferedBytes => !_pending.IsEmpty;
 
-    // A scalar result is one row and one EOF. Avoid allocating the window for these.
+    // Avoid allocating the large row window for one row and its EOF.
     private int _packetsBeforeReadAhead = 2;
 
     private readonly Stream _stream;
@@ -88,8 +88,7 @@ internal sealed partial class PacketReader
         cancellationToken.ThrowIfCancellationRequested();
         if (readAhead && GetRowWindow() is { } window)
         {
-            int read = await _stream.ReadAsync(window, cancellationToken).ConfigureAwait(false);
-            _pending = window.AsMemory(0, read);
+            await ReadAheadAsync(window, cancellationToken).ConfigureAwait(false);
         }
         PacketHeader header = await ReadCheckedHeaderAsync(cancellationToken).ConfigureAwait(false);
         if (header.PayloadLength >= _maxPayloadPerPacket)
@@ -136,8 +135,7 @@ internal sealed partial class PacketReader
     {
         if (readAhead && GetRowWindow() is { } window)
         {
-            int read = _stream.Read(window);
-            _pending = window.AsMemory(0, read);
+            ReadAhead(window);
         }
         PacketHeader header = ReadCheckedHeader();
         if (header.PayloadLength >= _maxPayloadPerPacket)
@@ -336,6 +334,36 @@ internal sealed partial class PacketReader
     {
         ReadExact(_headerBuffer);
         return PacketHeader.Parse(_headerBuffer);
+    }
+
+    // A single short read is sufficient. Framing completes split headers and bodies
+    // through ReadExact without waiting for the entire window to fill.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
+    internal async ValueTask ReadAheadAsync(byte[] window, CancellationToken cancellationToken)
+    {
+        if (_pending.IsEmpty)
+        {
+            int read = await _stream.ReadAsync(window, cancellationToken).ConfigureAwait(false);
+            _pending = window.AsMemory(0, read);
+        }
+    }
+
+    internal void ReadAhead(byte[] window)
+    {
+        if (_pending.IsEmpty)
+        {
+            int read = _stream.Read(window);
+            _pending = window.AsMemory(0, read);
+        }
+    }
+
+    internal void EnsureNoBufferedBytes()
+    {
+        // Do not hide unsolicited data from the pool's socket-liveness check.
+        if (HasBufferedBytes)
+        {
+            throw new MalformedPacketException("Unexpected bytes after the result terminator.");
+        }
     }
 
     // Decode complete rows directly out of the window before another read can refill it.

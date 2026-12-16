@@ -191,11 +191,13 @@ internal static class TextResultParser
 
         if (ResultPacket.IsError(firstPayload))
         {
+            reader.EnsureNoBufferedBytes();
             throw ResultPacket.ReadError(firstPayload, connectionId);
         }
 
         if (ResultPacket.IsOk(firstPayload))
         {
+            reader.EnsureNoBufferedBytes();
             return (ResultPacket.ReadOk(firstPayload), null);
         }
 
@@ -216,6 +218,7 @@ internal static class TextResultParser
                 .ConfigureAwait(false);
             if (ResultPacket.IsError(columnPayload.Span))
             {
+                reader.EnsureNoBufferedBytes();
                 throw ResultPacket.ReadError(columnPayload.Span, connectionId);
             }
 
@@ -259,11 +262,13 @@ internal static class TextResultParser
 
         if (ResultPacket.IsError(firstPayload))
         {
+            reader.EnsureNoBufferedBytes();
             throw ResultPacket.ReadError(firstPayload, connectionId);
         }
 
         if (ResultPacket.IsOk(firstPayload))
         {
+            reader.EnsureNoBufferedBytes();
             return (ResultPacket.ReadOk(firstPayload), null);
         }
 
@@ -282,6 +287,7 @@ internal static class TextResultParser
             using var columnPayload = reader.ReadMetadata(remainingMetadata);
             if (ResultPacket.IsError(columnPayload.Span))
             {
+                reader.EnsureNoBufferedBytes();
                 throw ResultPacket.ReadError(columnPayload.Span, connectionId);
             }
 

@@ -174,6 +174,17 @@ internal sealed class ResultRowReader
         CheckTerminator(cursor.Bytes);
     }
 
+    // A single buffered packet often completes the result after ExecuteScalar.
+    // Leave further rows, partial packets and sequential cursors to the timed drain.
+    internal bool TryDrainBufferedPacket()
+    {
+        if (_cursor is null && !_isConsumed && _reader.TryReadBufferedRow(out var payload))
+        {
+            CheckTerminator(payload);
+        }
+        return _isConsumed;
+    }
+
     /// <summary>
     /// Consumes the remaining row packets without decoding their values. This keeps the connection
     /// at a clean packet boundary when a caller abandons a result while avoiding allocations for
@@ -249,11 +260,7 @@ internal sealed class ResultRowReader
 
     private void FinishRows()
     {
-        // Do not hide unsolicited data from the pool's socket-liveness check.
-        if (_reader.HasBufferedBytes)
-        {
-            throw new MalformedPacketException("Unexpected bytes after the result terminator.");
-        }
+        _reader.EnsureNoBufferedBytes();
         _textRow = null;
         _isConsumed = true;
     }

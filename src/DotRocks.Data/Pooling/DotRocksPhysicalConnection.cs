@@ -22,6 +22,10 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
     private readonly TcpClient _client;
     private readonly Stream _stream;
     private readonly Lazy<byte[]> _rowBuffer = new(static () => new byte[16 * 1024]);
+
+    // ExecuteScalar never exposes a sequential reader. Reuse a small window for
+    // its response without creating the large row buffer on short queries.
+    private byte[]? _scalarBuffer;
     private readonly long _createdTimestamp;
     private readonly TimeSpan _maxLifetime;
 
@@ -37,6 +41,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
     private volatile bool _isDisposed;
     private volatile bool _isBroken;
     private volatile bool _sessionMayBeDirty;
+
+    private byte[] ScalarBuffer => _scalarBuffer ??= new byte[512];
 
     private DotRocksPhysicalConnection(
         TcpClient client,
@@ -406,7 +412,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
         byte[] payload,
         string ioFailureMessage,
         Func<byte[], PacketReader, uint, CancellationToken, ValueTask<T>> parseResponse,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        byte[]? readAheadBuffer = null
     )
     {
         if (_isDisposed)
@@ -424,6 +431,12 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
             // A command payload of 16 MiB or more spans several request packets, so the response
             // continues from the writer's next sequence id, not a fixed 1.
             reader.ResetSequence(writer.SequenceId);
+            if (readAheadBuffer is not null)
+            {
+                await reader
+                    .ReadAheadAsync(readAheadBuffer, cancellationToken)
+                    .ConfigureAwait(false);
+            }
             byte[] firstPayload = await reader
                 .ReadPayloadAsync(PacketReader.MaxMetadataPayloadLength, cancellationToken)
                 .ConfigureAwait(false);
@@ -445,7 +458,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
     private T ExecuteExchange<T>(
         byte[] payload,
         string ioFailureMessage,
-        Func<byte[], PacketReader, uint, T> parseResponse
+        Func<byte[], PacketReader, uint, T> parseResponse,
+        byte[]? readAheadBuffer = null
     )
     {
         if (_isDisposed)
@@ -461,6 +475,10 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
 
             var reader = new PacketReader(_stream) { RowBuffer = _rowBuffer };
             reader.ResetSequence(writer.SequenceId);
+            if (readAheadBuffer is not null)
+            {
+                reader.ReadAhead(readAheadBuffer);
+            }
             byte[] firstPayload = reader.ReadPayload(PacketReader.MaxMetadataPayloadLength);
             return parseResponse(firstPayload, reader, ConnectionId);
         }
@@ -650,7 +668,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
                         ct,
                         includeColumnNames: false
                     ),
-            cancellationToken
+            cancellationToken,
+            includeColumnNames ? null : ScalarBuffer
         );
 
     public StreamingQueryResult ExecutePreparedStreaming(
@@ -670,7 +689,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
                         reader,
                         id,
                         includeColumnNames: false
-                    )
+                    ),
+            includeColumnNames ? null : ScalarBuffer
         );
 
     /// <summary>Sends <c>COM_STMT_CLOSE</c> for the given statement id. The server sends no reply.</summary>
@@ -837,7 +857,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
                         ct,
                         includeColumnNames: false
                     ),
-            cancellationToken
+            cancellationToken,
+            includeColumnNames ? null : ScalarBuffer
         );
     }
 
@@ -851,7 +872,8 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
                 ? static (payload, reader, id) =>
                     TextResultParser.ReadStreaming(payload, reader, id)
                 : static (payload, reader, id) =>
-                    TextResultParser.ReadStreaming(payload, reader, id, includeColumnNames: false)
+                    TextResultParser.ReadStreaming(payload, reader, id, includeColumnNames: false),
+            includeColumnNames ? null : ScalarBuffer
         );
     }
 

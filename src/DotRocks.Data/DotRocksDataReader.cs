@@ -1052,16 +1052,21 @@ public sealed partial class DotRocksDataReader
             return true;
         }
 
-        // Draining is a courtesy. Bound the entire drain to one second even when the command
-        // has no timeout; the existing command budget may expire sooner.
-        using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-        using CancellationTokenRegistration abort = drainTimeout.Token.UnsafeRegister(
-            static state => ((DotRocksDataReader)state!).AbortRead(),
-            this
-        );
         _operationScope?.ResumeTimeout();
         try
         {
+            if (_rowReader.TryDrainBufferedPacket())
+            {
+                return true;
+            }
+
+            // Draining is a courtesy. Bound the entire drain to one second even when the command
+            // has no timeout; the existing command budget may expire sooner.
+            using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+            using CancellationTokenRegistration abort = drainTimeout.Token.UnsafeRegister(
+                static state => ((DotRocksDataReader)state!).AbortRead(),
+                this
+            );
             _rowReader.Drain();
             return true;
         }
@@ -1101,15 +1106,21 @@ public sealed partial class DotRocksDataReader
             return true;
         }
 
-        // See TryDrainStreamingRows: one second bounds disposal even with an infinite command
-        // timeout. An earlier command deadline or cancellation still interrupts the drain.
-        using var drain = _operationScope is { } scope
-            ? CancellationTokenSource.CreateLinkedTokenSource(scope.Token)
-            : new CancellationTokenSource();
-        drain.CancelAfter(TimeSpan.FromSeconds(1));
         _operationScope?.ResumeTimeout();
         try
         {
+            _operationScope?.Token.ThrowIfCancellationRequested();
+            if (_rowReader.TryDrainBufferedPacket())
+            {
+                return true;
+            }
+
+            // See TryDrainStreamingRows: one second bounds disposal even with an infinite command
+            // timeout. An earlier command deadline or cancellation still interrupts the drain.
+            using var drain = _operationScope is { } scope
+                ? CancellationTokenSource.CreateLinkedTokenSource(scope.Token)
+                : new CancellationTokenSource();
+            drain.CancelAfter(TimeSpan.FromSeconds(1));
             await _rowReader.DrainAsync(drain.Token).ConfigureAwait(false);
             return true;
         }
