@@ -68,8 +68,9 @@ applies to the entire row. Batches retain their buffered behavior.
 ## Time is bounded per fetch, not per query
 
 `CommandTimeout` applies to **each row fetch**, re-armed as the reader advances. A stalled
-server fails the read; a legitimately long scan that keeps producing rows is not cut off by
-one total budget. Sequential field reads also re-arm the timeout for each fetch.
+server fails the read. A long scan that keeps producing rows can continue. Sequential
+field reads re-arm the timeout when fetching more data. A contiguous read that fits
+in the current field buffer copies the bytes directly without restarting the timer.
 Command and batch timeout values range from 0 to 4,294,967 seconds. Zero disables the timer.
 
 `DbCommand.Cancel()` works while rows are being read, and the token passed to `ReadAsync`

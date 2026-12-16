@@ -14,6 +14,8 @@ version is derived from the release tag at publish time.
   still materialize the requested field, and the logical packet limit still applies.
 
 ### Changed
+- Avoid restarting the I/O timeout for sequential text and binary reads that can
+  be served entirely from buffered field data.
 - Reuse the sequential field buffer across wide rows and reduce stream reads when
   scanning many small rows with `CommandBehavior.SequentialAccess`.
 - Reduce stream reads and allocations for short scalar queries by reusing a 512-byte

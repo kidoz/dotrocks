@@ -91,6 +91,12 @@ internal static class PerformanceBudgetCatalog
                     MaxMeanNanoseconds: 2_000_000,
                     MaxAllocatedBytes: 32_768
                 ),
+                // Allow the same bounded cursor plus the UTF-8 decoder and timeout scope.
+                ["StreamTextFieldAsync"] = new(
+                    "StreamTextFieldAsync",
+                    MaxMeanNanoseconds: 2_000_000,
+                    MaxAllocatedBytes: 32_768
+                ),
                 ["WriteLengthEncodedRow"] = new(
                     "WriteLengthEncodedRow",
                     MaxMeanNanoseconds: 5_000,

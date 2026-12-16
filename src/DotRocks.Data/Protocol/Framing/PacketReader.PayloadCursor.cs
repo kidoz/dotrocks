@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using DotRocks.Data.Protocol.Serialization;
 
 namespace DotRocks.Data.Protocol.Framing;
@@ -58,6 +59,7 @@ internal sealed partial class PacketReader
             await FillAsync(9, asynchronous, token).ConfigureAwait(false);
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask FillAsync(int minimum, bool asynchronous, CancellationToken token)
         {
             if (Bytes.Length >= minimum || FullyBuffered)
@@ -117,6 +119,7 @@ internal sealed partial class PacketReader
             }
         }
 
+        [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
         public async ValueTask ConsumeAsync(
             int count,
             Memory<byte> destination,

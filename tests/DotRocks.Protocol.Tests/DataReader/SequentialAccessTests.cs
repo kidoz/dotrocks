@@ -269,6 +269,95 @@ public sealed class SequentialAccessTests
     }
 
     [Fact]
+    public async Task GetTextReader_PreservesUtf8AcrossRefillsAndStopsAtNextColumn()
+    {
+        var token = TestContext.Current.CancellationToken;
+        // Split a four-byte character at the text reader's 1 KiB boundary and a
+        // two-byte character at the cursor boundary after the three-byte length.
+        string value = new string('a', 1023) + "😀" + new string('b', 15353) + "λend";
+        using var packets = StarRocksPacketFactory.PayloadStream(
+            0,
+            StarRocksPacketFactory.TextRow(value, "next"),
+            StarRocksPacketFactory.Eof()
+        );
+        using var reader = CreateReader(
+            packets,
+            [Column(ColumnType.VarString), Column(ColumnType.VarString)]
+        );
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        using (var field = reader.GetTextReader(0))
+        {
+            var chars = new char[257];
+            var result = new StringBuilder();
+            int read;
+            while ((read = await field.ReadAsync(chars, token).ConfigureAwait(true)) > 0)
+            {
+                result.Append(chars, 0, read);
+            }
+            Assert.Equal(value, result.ToString());
+        }
+        Assert.Equal("next", reader.GetString(1));
+        Assert.False(await reader.ReadAsync(token).ConfigureAwait(true));
+    }
+
+    [Fact]
+    public async Task GetStream_CanceledBufferedReadLeavesDestinationUntouched()
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var packets = StarRocksPacketFactory.PayloadStream(
+            0,
+            StarRocksPacketFactory.BinaryRow(new byte[50_000]),
+            StarRocksPacketFactory.Eof()
+        );
+        using var reader = CreateReader(packets, [Column(ColumnType.Blob)]);
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        using var field = reader.GetStream(0);
+        byte[] destination = [42];
+        using var canceled = new CancellationTokenSource();
+        await canceled.CancelAsync().ConfigureAwait(true);
+        await Assert
+            .ThrowsAnyAsync<OperationCanceledException>(() =>
+                field.ReadAsync(destination, canceled.Token).AsTask()
+            )
+            .ConfigureAwait(true);
+        Assert.Equal(42, destination[0]);
+        Assert.Equal(0, field.Position);
+    }
+
+    [Fact]
+    public void GetBytes_AlternatesBufferedReadsAndForwardSkipsWithoutCrossingFields()
+    {
+        byte[] data = new byte[40_000];
+        for (int i = 0; i < data.Length; i++)
+        {
+            data[i] = (byte)(i % 251);
+        }
+        using var packets = StarRocksPacketFactory.PayloadStream(
+            0,
+            StarRocksPacketFactory.BinaryRow(data, "next"u8.ToArray()),
+            StarRocksPacketFactory.Eof()
+        );
+        using var reader = CreateReader(
+            packets,
+            [Column(ColumnType.Blob), Column(ColumnType.VarString)]
+        );
+        Assert.True(reader.Read());
+        byte[] buffer = new byte[512];
+        foreach (int offset in new[] { 0, 512, 16_200, 16_712, 39_400, 39_912 })
+        {
+            int length = Math.Min(buffer.Length, data.Length - offset);
+            Assert.Equal(length, reader.GetBytes(0, offset, buffer, 0, buffer.Length));
+            Assert.True(data.AsSpan(offset, length).SequenceEqual(buffer.AsSpan(0, length)));
+        }
+        Assert.Equal(0, reader.GetBytes(0, data.Length, buffer, 0, buffer.Length));
+        Assert.Throws<InvalidOperationException>(() =>
+            reader.GetBytes(0, 0, buffer, 0, buffer.Length)
+        );
+        Assert.Equal("next", reader.GetString(1));
+        Assert.False(reader.Read());
+    }
+
+    [Fact]
     public void GetChars_PreservesUtf8AcrossChunksAndRejectsBackwardSeeks()
     {
         string value = "\uFEFF" + string.Concat(Enumerable.Repeat("aλ😀", 10_000));

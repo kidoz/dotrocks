@@ -19,7 +19,9 @@ namespace DotRocks.Benchmarks;
 public class SequentialAccessBenchmarks
 {
     private readonly byte[] _chunk = new byte[4096];
+    private readonly char[] _characters = new char[4096];
     private byte[] _packets = [];
+    private ColumnDefinition[] _textColumns = [];
     private ColumnDefinition[] _columns = [];
 
     /// <summary>Size of the binary value, excluding packet headers.</summary>
@@ -46,10 +48,20 @@ public class SequentialAccessBenchmarks
                 0
             ),
         ];
+        _textColumns =
+        [
+            _columns[0] with
+            {
+                CharacterSet = 33,
+                ColumnType = (byte)ColumnType.VarString,
+            },
+        ];
         using var stream = new MemoryStream();
         var writer = new PacketWriter(stream);
         using var row = new ProtocolWriter();
-        row.WriteLengthEncodedBytes(new byte[FieldSize]);
+        byte[] value = new byte[FieldSize];
+        value.AsSpan().Fill((byte)'a');
+        row.WriteLengthEncodedBytes(value);
         writer.WritePayload(row.WrittenSpan);
         writer.WritePayload([0xfe, 0, 0, 2, 0]);
         _packets = stream.ToArray();
@@ -60,11 +72,7 @@ public class SequentialAccessBenchmarks
     public long StreamBinaryField()
     {
         using var stream = new MemoryStream(_packets, writable: false);
-        var rows = ResultRowReader.ForText(new PacketReader(stream), _columns, null);
-        using var reader = new DotRocksDataReader(
-            StreamingQueryResult.FromRows(_columns, rows),
-            behavior: CommandBehavior.SequentialAccess
-        );
+        using var reader = CreateReader(stream, _columns);
         long total = 0;
         if (reader.Read())
         {
@@ -79,5 +87,44 @@ public class SequentialAccessBenchmarks
             throw new InvalidOperationException("Unexpected sequential result size.");
         }
         return total;
+    }
+
+    /// <summary>Reads UTF-8 chunks with the same per-fetch timeout as a live command.</summary>
+    [Benchmark]
+    public async Task<int> StreamTextFieldAsync()
+    {
+        using var stream = new MemoryStream(_packets, writable: false);
+        using var scope = new ActiveOperationScope(
+            new ActiveOperationGate(),
+            30,
+            "Reader busy.",
+            CancellationToken.None
+        );
+        using var reader = CreateReader(stream, _textColumns);
+        reader.AttachOperationScope(scope);
+        int total = 0;
+        if (await reader.ReadAsync())
+        {
+            using var field = reader.GetTextReader(0);
+            int count;
+            while ((count = await field.ReadAsync(_characters.AsMemory())) > 0)
+            {
+                total += count;
+            }
+        }
+        if (total != FieldSize || await reader.ReadAsync())
+        {
+            throw new InvalidOperationException("Unexpected sequential text length.");
+        }
+        return total;
+    }
+
+    private static DotRocksDataReader CreateReader(Stream stream, ColumnDefinition[] columns)
+    {
+        var rows = ResultRowReader.ForText(new PacketReader(stream), columns, null);
+        return new DotRocksDataReader(
+            StreamingQueryResult.FromRows(columns, rows),
+            behavior: CommandBehavior.SequentialAccess
+        );
     }
 }

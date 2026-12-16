@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using DotRocks.Data.Pooling;
 using DotRocks.Data.Protocol.Results;
@@ -53,6 +54,7 @@ public sealed partial class DotRocksDataReader
         return WideRow.IsNull;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<int> AccessFieldAsync(
         int ordinal,
         FieldOperation operation,
@@ -65,6 +67,18 @@ public sealed partial class DotRocksDataReader
         ValidateReadableRow();
         ValidateOrdinal(ordinal);
         SequentialRow row = WideRow!;
+        // A text reader can request many small chunks from one cursor window.
+        // Arm the I/O timeout only when the request may need more bytes.
+        if (
+            operation == FieldOperation.Copy
+            && ordinal == row.Ordinal
+            && !token.IsCancellationRequested
+            && _operationScope?.Token.IsCancellationRequested != true
+            && row.TryReadBuffered(offset, buffer.Span, out int copied)
+        )
+        {
+            return copied;
+        }
         if (ordinal > row.Ordinal)
         {
             ClearCharacterReader();

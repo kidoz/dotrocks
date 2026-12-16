@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using DotRocks.Data.Protocol.Framing;
 using DotRocks.Data.Protocol.Serialization;
 
@@ -131,6 +132,24 @@ internal sealed class SequentialRow(
         Materialized = true;
     }
 
+    // Only satisfy a complete, contiguous request here. A skip or refill must
+    // use the timed path, and the next column may already be in the same window.
+    public bool TryReadBuffered(long offset, Span<byte> destination, out int count)
+    {
+        count = Math.Min(_remaining, destination.Length);
+        if (Materialized || offset != Position || count > payload.Bytes.Length)
+        {
+            count = 0;
+            return false;
+        }
+
+        payload.Bytes[..count].CopyTo(destination);
+        payload.Advance(count);
+        _remaining -= count;
+        return true;
+    }
+
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<int> ReadAsync(
         long offset,
         Memory<byte> destination,
