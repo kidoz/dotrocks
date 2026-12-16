@@ -1,3 +1,4 @@
+using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
@@ -25,6 +26,9 @@ public class LargeResultStreamingBenchmarks
     private const int InsertChunk = 2_000;
 
     private string _connectionString = string.Empty;
+
+    [Params(CommandBehavior.Default, CommandBehavior.SequentialAccess)]
+    public CommandBehavior Behavior { get; set; }
 
     [GlobalSetup]
     public void Setup()
@@ -73,14 +77,22 @@ public class LargeResultStreamingBenchmarks
         command.CommandText = "SELECT id, value, amount FROM large_rows";
 
         long checksum = 0;
-        await using DbDataReader reader = await command.ExecuteReaderAsync();
+        int rows = 0;
+        await using DbDataReader reader = await command.ExecuteReaderAsync(Behavior);
         while (await reader.ReadAsync())
         {
+            rows++;
             checksum += reader.GetInt64(0);
             _ = reader.GetString(1);
             _ = reader.GetDecimal(2);
         }
 
+        if (rows != RowCount || checksum != (long)RowCount * (RowCount - 1) / 2)
+        {
+            throw new InvalidOperationException(
+                "The streaming benchmark returned unexpected rows."
+            );
+        }
         return checksum;
     }
 }

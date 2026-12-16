@@ -18,7 +18,7 @@ internal sealed partial class PacketReader
     public const int DefaultMaxLogicalPayloadLength = 64 * 1024 * 1024;
 
     // A physical connection lends its window to one command at a time. Scalars can read
-    // ahead from the first packet. Public readers keep metadata and sequential reads exact.
+    // ahead from the first packet. Public readers can read ahead only after metadata.
     internal Lazy<byte[]>? RowBuffer { get; init; }
     private ReadOnlyMemory<byte> _pending;
     internal bool HasBufferedBytes => !_pending.IsEmpty;

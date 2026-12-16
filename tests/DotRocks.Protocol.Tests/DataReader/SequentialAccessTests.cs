@@ -13,6 +13,39 @@ namespace DotRocks.Protocol.Tests.DataReader;
 
 public sealed class SequentialAccessTests
 {
+    [Fact]
+    public void Read_ReusesSequentialBufferAcrossWideRows()
+    {
+        const int rowCount = 32;
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets);
+        using var row = new ProtocolWriter();
+        row.WriteLengthEncodedBytes(new byte[64 * 1024]);
+        for (int i = 0; i < rowCount; i++)
+        {
+            writer.WritePayload(row.WrittenSpan);
+        }
+        writer.WritePayload(StarRocksPacketFactory.Eof());
+        packets.Position = 0;
+
+        using var reader = CreateReader(packets, [Column(ColumnType.Blob)]);
+        // The first row grows the cursor to its maximum size. Advancing past unread
+        // fields must reuse that storage even when every packet exceeds the window.
+        Assert.True(reader.Read());
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        int count = 1;
+        while (reader.Read())
+        {
+            count++;
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(rowCount, count);
+        Assert.True(
+            allocated < 32 * 1024,
+            $"Advancing across wide rows allocated {allocated} bytes."
+        );
+    }
+
     [Theory]
     [InlineData(256 * 1024)]
     [InlineData(4 * 1024 * 1024)]
@@ -144,6 +177,76 @@ public sealed class SequentialAccessTests
         Assert.True(reader.Read());
         Assert.Equal("last", reader.GetString(0));
         Assert.False(reader.Read());
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(8)]
+    [InlineData(11)]
+    [InlineData(16 * 1024)]
+    public async Task ReadAsync_HandlesPartialPacketsAcrossSmallAndWideRows(int windowSize)
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var packets = new MemoryStream();
+        var writer = new PacketWriter(packets);
+        byte[] small = StarRocksPacketFactory.TextRow("abc");
+        // Cross a sequence-id rollover, then switch to a field larger than both windows.
+        for (int i = 0; i < 260; i++)
+        {
+            writer.WritePayload(small);
+        }
+        string wide = new('λ', 25_000);
+        writer.WritePayload(StarRocksPacketFactory.TextRow(wide));
+        writer.WritePayload(StarRocksPacketFactory.TextRow("last"));
+        writer.WritePayload(StarRocksPacketFactory.Eof());
+        packets.Position = 0;
+        var window = new Lazy<byte[]>(() => new byte[windowSize]);
+        using var reader = CreateReader(packets, [Column(ColumnType.VarString)], rowBuffer: window);
+        for (int i = 0; i < 260; i++)
+        {
+            Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+            Assert.Equal("abc", reader.GetString(0));
+        }
+        Assert.True(window.IsValueCreated);
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        using (var field = reader.GetTextReader(0))
+        {
+            Assert.Equal(wide, await field.ReadToEndAsync(token).ConfigureAwait(true));
+        }
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        Assert.Equal("last", reader.GetString(0));
+        Assert.False(await reader.ReadAsync(token).ConfigureAwait(true));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Read_RejectsInvalidPrefetchedPackets(bool badSequence)
+    {
+        byte[] row = StarRocksPacketFactory.TextRow("abc");
+        using var packets = StarRocksPacketFactory.PayloadStream(
+            0,
+            row,
+            row,
+            StarRocksPacketFactory.Eof(),
+            StarRocksPacketFactory.Ok()
+        );
+        if (badSequence)
+        {
+            packets.GetBuffer()[MySqlPacket.HeaderLength + row.Length + 3] = 77;
+        }
+        using var reader = CreateReader(
+            packets,
+            [Column(ColumnType.VarString)],
+            rowBuffer: new Lazy<byte[]>(new byte[128])
+        );
+        Assert.True(reader.Read());
+        if (!badSequence)
+        {
+            Assert.True(reader.Read());
+            Assert.Equal(packets.Length, packets.Position);
+        }
+        Assert.Throws<DotRocksException>(() => reader.Read());
     }
 
     [Fact]
@@ -360,10 +463,11 @@ public sealed class SequentialAccessTests
         Stream stream,
         ColumnDefinition[] columns,
         bool binary = false,
-        int packetSize = MySqlPacket.MaxPacketPayloadLength
+        int packetSize = MySqlPacket.MaxPacketPayloadLength,
+        Lazy<byte[]>? rowBuffer = null
     )
     {
-        var packets = new PacketReader(stream, packetSize);
+        var packets = new PacketReader(stream, packetSize) { RowBuffer = rowBuffer };
         var rows = binary
             ? ResultRowReader.ForBinary(packets, columns, null)
             : ResultRowReader.ForText(packets, columns, null);

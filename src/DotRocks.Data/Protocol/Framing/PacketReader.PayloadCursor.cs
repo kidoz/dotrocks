@@ -5,11 +5,12 @@ namespace DotRocks.Data.Protocol.Framing;
 internal sealed partial class PacketReader
 {
     /// <summary>
-    /// A bounded window on one logical payload. Never reads through its final physical packet
-    /// into the next row. Continuations use the same sequence and size checks as whole reads.
+    /// A bounded window on one logical payload. Any bytes prefetched for later rows stay
+    /// in the packet reader. Continuations use the same sequence and size checks as whole reads.
     /// </summary>
     internal sealed class PayloadCursor(PacketReader reader)
     {
+        private const int SmallWindowSize = 256;
         private const int WindowSize = 16 * 1024;
         private byte[] _buffer = [];
         private int _start;
@@ -36,6 +37,21 @@ internal sealed partial class PacketReader
 
         public async ValueTask BeginAsync(bool asynchronous, CancellationToken token)
         {
+            token.ThrowIfCancellationRequested();
+            // After a small row, share the ordinary reader's read-ahead window so short
+            // rows need fewer stream reads. Wide fields keep their own bounded cursor.
+            if (_total is > 0 and <= SmallWindowSize && reader.GetRowWindow() is { } window)
+            {
+                if (asynchronous)
+                {
+                    await reader.ReadAheadAsync(window, token).ConfigureAwait(false);
+                }
+                else
+                {
+                    reader.ReadAhead(window);
+                }
+            }
+
             _start = _end = _remaining = _total = 0;
             _continuation = true;
             // Enough to distinguish an EOF packet from an eight-byte length prefix.
@@ -64,10 +80,17 @@ internal sealed partial class PacketReader
                         throw reader.LogicalPayloadTooLarge();
                     }
                     // Consumers such as Dapper request sequential access even for tiny rows.
-                    // Grow only at the start of a message, when no previous bytes are needed.
-                    if (_total == 0 && header.PayloadLength > _buffer.Length)
+                    // Grow only at a message boundary and keep the full window for later rows
+                    // even when a physical packet is larger than the window.
+                    if (
+                        _total == 0
+                        && _buffer.Length < WindowSize
+                        && header.PayloadLength > _buffer.Length
+                    )
                     {
-                        _buffer = new byte[header.PayloadLength <= 256 ? 256 : WindowSize];
+                        _buffer = new byte[
+                            header.PayloadLength <= SmallWindowSize ? SmallWindowSize : WindowSize
+                        ];
                     }
                     _total += header.PayloadLength;
                     _remaining = header.PayloadLength;

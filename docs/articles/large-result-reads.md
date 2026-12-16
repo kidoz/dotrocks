@@ -13,8 +13,9 @@ each decision.
 ## Default row streaming
 
 `ExecuteReaderAsync` returns as soon as the column metadata arrives. By default, each `ReadAsync` then
-reads exactly one row packet off the wire and decodes it, so memory use is bounded by the
-**widest single row**, not by the size of the result set:
+decodes one row. The connection can read several small packets into a reusable 16 KiB
+buffer in one operation. Memory use depends on the **widest single row** and the fixed
+buffer size. It stays bounded as the number of rows grows.
 
 ```csharp
 await using var command = connection.CreateCommand();
@@ -36,7 +37,9 @@ allocation ceiling while retaining nothing afterwards.
 ## Stream a large field
 
 For a single command using the native SQL transport, pass `CommandBehavior.SequentialAccess`
-to read wide rows through a 16 KiB buffer. This works for text and server-prepared queries.
+to read wide rows through a buffer that grows to at most 16 KiB and is reused across rows.
+After small rows the reader can also use the connection’s 16 KiB read-ahead buffer.
+This works for text and server-prepared queries.
 Use `GetStream` or `GetBytes` for binary columns and `GetTextReader` or `GetChars` for text.
 
 ```csharp

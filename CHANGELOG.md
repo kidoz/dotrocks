@@ -14,6 +14,8 @@ version is derived from the release tag at publish time.
   still materialize the requested field, and the logical packet limit still applies.
 
 ### Changed
+- Reuse the sequential field buffer across wide rows and reduce stream reads when
+  scanning many small rows with `CommandBehavior.SequentialAccess`.
 - Reduce stream reads and allocations for short scalar queries by reusing a 512-byte
   buffer per physical connection and consuming a buffered result terminator during disposal.
 - Reduce allocations for scalar results by skipping column name decoding and reusing
