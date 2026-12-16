@@ -9,6 +9,40 @@ public sealed class PacketFramingTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task PooledMetadata_ContinuationHonorsRemainingBlockBudget(bool asynchronous)
+    {
+        var token = TestContext.Current.CancellationToken;
+        using var stream = new MemoryStream();
+        var writer = new PacketWriter(stream, maxPayloadPerPacket: 4);
+        await writer.WritePayloadAsync(new byte[7], token).ConfigureAwait(true);
+        stream.Position = 0;
+        var reader = new PacketReader(stream, maxPayloadPerPacket: 4);
+        if (asynchronous)
+        {
+            await Assert
+                .ThrowsAsync<MalformedPacketException>(async () =>
+                {
+                    using var payload = await reader
+                        .ReadMetadataAsync(6, token)
+                        .ConfigureAwait(true);
+                })
+                .ConfigureAwait(true);
+        }
+        else
+        {
+            Assert.Throws<MalformedPacketException>(() =>
+            {
+                using var payload = reader.ReadMetadata(6);
+            });
+        }
+
+        // The second packet header fits, but its three payload bytes exceed the budget.
+        Assert.Equal(3, stream.Length - stream.Position);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task MetadataLimit_RejectsOversizedHeaderBeforeReadingPayload(bool asynchronous)
     {
         byte[] bytes = new byte[MySqlPacket.HeaderLength];

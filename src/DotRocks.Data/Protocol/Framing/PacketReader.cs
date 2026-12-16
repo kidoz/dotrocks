@@ -64,12 +64,28 @@ internal sealed partial class PacketReader
     /// because its total length is not known until reassembly completes; those are rare (a value
     /// larger than one 16 MB packet) and the returned payload reports itself as unpooled.
     /// </remarks>
-    public async ValueTask<PooledPayload> ReadPayloadPooledAsync(
+    public ValueTask<PooledPayload> ReadPayloadPooledAsync(
         CancellationToken cancellationToken = default
+    ) => ReadPooledAsync(_maxLogicalPayloadLength, readAhead: true, cancellationToken);
+
+    // Column definitions and their terminator must stay within the metadata budget.
+    // Read exactly one packet so a later sequential reader still owns all row bytes.
+    internal ValueTask<PooledPayload> ReadMetadataAsync(
+        int remaining,
+        CancellationToken cancellationToken
+    ) => ReadPooledAsync(MetadataLimit(remaining), readAhead: false, cancellationToken);
+
+    private int MetadataLimit(int remaining) =>
+        Math.Min(Math.Min(MaxMetadataPayloadLength, remaining), _maxLogicalPayloadLength);
+
+    private async ValueTask<PooledPayload> ReadPooledAsync(
+        int maximumLength,
+        bool readAhead,
+        CancellationToken cancellationToken
     )
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (GetRowWindow() is { } window)
+        if (readAhead && GetRowWindow() is { } window)
         {
             int read = await _stream.ReadAsync(window, cancellationToken).ConfigureAwait(false);
             _pending = window.AsMemory(0, read);
@@ -77,14 +93,18 @@ internal sealed partial class PacketReader
         PacketHeader header = await ReadCheckedHeaderAsync(cancellationToken).ConfigureAwait(false);
         if (header.PayloadLength >= _maxPayloadPerPacket)
         {
-            byte[] reassembled = await ContinuePayloadAsync(header, cancellationToken)
+            byte[] reassembled = await ContinuePayloadAsync(
+                    header,
+                    cancellationToken,
+                    maximumLength
+                )
                 .ConfigureAwait(false);
             return new PooledPayload(reassembled, reassembled.Length, pooled: false);
         }
 
-        if (header.PayloadLength > _maxLogicalPayloadLength)
+        if (header.PayloadLength > maximumLength)
         {
-            throw LogicalPayloadTooLarge();
+            throw LogicalPayloadTooLarge(maximumLength);
         }
 
         byte[] buffer = ArrayPool<byte>.Shared.Rent(header.PayloadLength);
@@ -105,9 +125,15 @@ internal sealed partial class PacketReader
     /// <summary>
     /// Synchronous counterpart to <see cref="ReadPayloadPooledAsync"/>.
     /// </summary>
-    public PooledPayload ReadPayloadPooled()
+    public PooledPayload ReadPayloadPooled() =>
+        ReadPooled(_maxLogicalPayloadLength, readAhead: true);
+
+    internal PooledPayload ReadMetadata(int remaining) =>
+        ReadPooled(MetadataLimit(remaining), readAhead: false);
+
+    private PooledPayload ReadPooled(int maximumLength, bool readAhead)
     {
-        if (GetRowWindow() is { } window)
+        if (readAhead && GetRowWindow() is { } window)
         {
             int read = _stream.Read(window);
             _pending = window.AsMemory(0, read);
@@ -115,13 +141,13 @@ internal sealed partial class PacketReader
         PacketHeader header = ReadCheckedHeader();
         if (header.PayloadLength >= _maxPayloadPerPacket)
         {
-            byte[] reassembled = ContinuePayload(header);
+            byte[] reassembled = ContinuePayload(header, maximumLength);
             return new PooledPayload(reassembled, reassembled.Length, pooled: false);
         }
 
-        if (header.PayloadLength > _maxLogicalPayloadLength)
+        if (header.PayloadLength > maximumLength)
         {
-            throw LogicalPayloadTooLarge();
+            throw LogicalPayloadTooLarge(maximumLength);
         }
 
         byte[] buffer = ArrayPool<byte>.Shared.Rent(header.PayloadLength);

@@ -10,6 +10,62 @@ namespace DotRocks.Protocol.Tests.Results;
 public sealed class TextResultParserTests
 {
     [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ScalarMetadata_ValidatesTypesWithoutReadingAhead(
+        bool binary,
+        bool asynchronous
+    )
+    {
+        var token = TestContext.Current.CancellationToken;
+        byte[] row = binary ? [0, 0, 42, 0, 0, 0] : StarRocksPacketFactory.TextRow("42");
+        using var stream = StarRocksPacketFactory.PayloadStream(
+            0,
+            StarRocksPacketFactory.ColumnDefinition("answer", (byte)ColumnType.Long),
+            StarRocksPacketFactory.Eof(),
+            row,
+            StarRocksPacketFactory.Eof()
+        );
+        // A previous query on this physical connection already allocated its row window.
+        var reader = new PacketReader(stream) { RowBuffer = new Lazy<byte[]>(new byte[4096]) };
+        var result = (binary, asynchronous) switch
+        {
+            (true, true) => await TextResultParser
+                .ReadBinaryStreamingAsync([1], reader, null, token, includeColumnNames: false)
+                .ConfigureAwait(true),
+            (true, false) => TextResultParser.ReadBinaryStreaming(
+                [1],
+                reader,
+                null,
+                includeColumnNames: false
+            ),
+            (false, true) => await TextResultParser
+                .ReadStreamingAsync([1], reader, null, token, includeColumnNames: false)
+                .ConfigureAwait(true),
+            (false, false) => TextResultParser.ReadStreaming(
+                [1],
+                reader,
+                null,
+                includeColumnNames: false
+            ),
+        };
+        Assert.False(reader.HasBufferedBytes);
+        Assert.Equal(2, reader.SequenceId);
+        var column = Assert.Single(result.Columns);
+        Assert.Empty(column.Catalog);
+        Assert.Empty(column.Name);
+        Assert.Empty(column.OriginalName);
+        Assert.Equal(typeof(int), ColumnTypeMapper.GetFieldType(column));
+        Assert.NotNull(result.RowReader);
+        var values = await result.RowReader.ReadRowAsync(token).ConfigureAwait(true);
+        Assert.NotNull(values);
+        Assert.Equal(42, Assert.Single(values));
+        Assert.Null(await result.RowReader.ReadRowAsync(token).ConfigureAwait(true));
+    }
+
+    [Theory]
     [InlineData(false)]
     [InlineData(true)]
     public async Task MetadataBlock_RejectsExcessiveAggregateBeforeRows(bool asynchronous)
@@ -503,6 +559,9 @@ public sealed class TextResultParserTests
     {
         Assert.Throws<MalformedPacketException>(() =>
             TextResultParser.ReadColumnDefinition(payload)
+        );
+        Assert.Throws<MalformedPacketException>(() =>
+            TextResultParser.ReadColumnDefinition(payload, includeColumnNames: false)
         );
     }
 

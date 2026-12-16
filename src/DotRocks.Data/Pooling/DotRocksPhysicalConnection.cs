@@ -631,34 +631,44 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
     public ValueTask<StreamingQueryResult> ExecutePreparedStreamingAsync(
         uint statementId,
         IReadOnlyList<object?> parameterValues,
+        bool includeColumnNames,
         CancellationToken cancellationToken
     ) =>
-        ExecuteExchangeAsync(
+        ExecuteExchangeAsync<StreamingQueryResult>(
             BinaryParameterEncoder.BuildExecute(statementId, parameterValues),
             "I/O failed while executing the prepared StarRocks statement.",
-            static (firstPayload, reader, connectionId, ct) =>
-                TextResultParser.ReadBinaryStreamingAsync(
-                    firstPayload,
-                    reader,
-                    connectionId: connectionId,
-                    ct
-                ),
+            includeColumnNames
+                ? static (payload, reader, id, ct) =>
+                    TextResultParser.ReadBinaryStreamingAsync(payload, reader, id, ct)
+                : static (payload, reader, id, ct) =>
+                    TextResultParser.ReadBinaryStreamingAsync(
+                        payload,
+                        reader,
+                        id,
+                        ct,
+                        includeColumnNames: false
+                    ),
             cancellationToken
         );
 
     public StreamingQueryResult ExecutePreparedStreaming(
         uint statementId,
-        IReadOnlyList<object?> parameterValues
+        IReadOnlyList<object?> parameterValues,
+        bool includeColumnNames
     ) =>
-        ExecuteExchange(
+        ExecuteExchange<StreamingQueryResult>(
             BinaryParameterEncoder.BuildExecute(statementId, parameterValues),
             "I/O failed while executing the prepared StarRocks statement.",
-            static (firstPayload, reader, connectionId) =>
-                TextResultParser.ReadBinaryStreaming(
-                    firstPayload,
-                    reader,
-                    connectionId: connectionId
-                )
+            includeColumnNames
+                ? static (payload, reader, id) =>
+                    TextResultParser.ReadBinaryStreaming(payload, reader, id)
+                : static (payload, reader, id) =>
+                    TextResultParser.ReadBinaryStreaming(
+                        payload,
+                        reader,
+                        id,
+                        includeColumnNames: false
+                    )
         );
 
     /// <summary>Sends <c>COM_STMT_CLOSE</c> for the given statement id. The server sends no reply.</summary>
@@ -806,53 +816,71 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
 
     public ValueTask<StreamingQueryResult> ExecuteQueryStreamingAsync(
         string commandText,
+        bool includeColumnNames,
         CancellationToken cancellationToken
     )
     {
         MarkSessionDirtyIfMutating(commandText);
-        return ExecuteExchangeAsync(
+        return ExecuteExchangeAsync<StreamingQueryResult>(
             QueryCommandBuilder.Build(commandText),
             "I/O failed while executing the StarRocks command.",
-            static (firstPayload, reader, connectionId, ct) =>
-                TextResultParser.ReadStreamingAsync(
-                    firstPayload,
-                    reader,
-                    connectionId: connectionId,
-                    ct
-                ),
+            includeColumnNames
+                ? static (payload, reader, id, ct) =>
+                    TextResultParser.ReadStreamingAsync(payload, reader, id, ct)
+                : static (payload, reader, id, ct) =>
+                    TextResultParser.ReadStreamingAsync(
+                        payload,
+                        reader,
+                        id,
+                        ct,
+                        includeColumnNames: false
+                    ),
             cancellationToken
         );
     }
 
-    public StreamingQueryResult ExecuteQueryStreaming(string commandText)
+    public StreamingQueryResult ExecuteQueryStreaming(string commandText, bool includeColumnNames)
     {
         MarkSessionDirtyIfMutating(commandText);
-        return ExecuteExchange(
+        return ExecuteExchange<StreamingQueryResult>(
             QueryCommandBuilder.Build(commandText),
             "I/O failed while executing the StarRocks command.",
-            static (firstPayload, reader, connectionId) =>
-                TextResultParser.ReadStreaming(firstPayload, reader, connectionId: connectionId)
+            includeColumnNames
+                ? static (payload, reader, id) =>
+                    TextResultParser.ReadStreaming(payload, reader, id)
+                : static (payload, reader, id) =>
+                    TextResultParser.ReadStreaming(payload, reader, id, includeColumnNames: false)
         );
     }
 
     internal async ValueTask<StreamingQueryResult> ExecuteCachedAsync(
         string commandText,
         IReadOnlyList<object?> values,
+        bool includeColumnNames,
         CancellationToken cancellationToken
     )
     {
         StatementPrepareResult prepared = await PrepareCachedAsync(commandText, cancellationToken)
             .ConfigureAwait(false);
         ValidateParameterCount(prepared, values.Count);
-        return await ExecutePreparedStreamingAsync(prepared.StatementId, values, cancellationToken)
+        return await ExecutePreparedStreamingAsync(
+                prepared.StatementId,
+                values,
+                includeColumnNames,
+                cancellationToken
+            )
             .ConfigureAwait(false);
     }
 
-    internal StreamingQueryResult ExecuteCached(string commandText, IReadOnlyList<object?> values)
+    internal StreamingQueryResult ExecuteCached(
+        string commandText,
+        IReadOnlyList<object?> values,
+        bool includeColumnNames
+    )
     {
         StatementPrepareResult prepared = PrepareCached(commandText);
         ValidateParameterCount(prepared, values.Count);
-        return ExecutePreparedStreaming(prepared.StatementId, values);
+        return ExecutePreparedStreaming(prepared.StatementId, values, includeColumnNames);
     }
 
     private static void ValidateParameterCount(StatementPrepareResult prepared, int count)

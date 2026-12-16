@@ -13,7 +13,7 @@ namespace DotRocks.Data.Protocol.Results;
 internal static class TextResultParser
 {
     // Upper bound on the column count accepted from the server before any column packet is read.
-    // The count is a length-encoded integer that drives a list pre-allocation, so an unbounded
+    // The count is a length-encoded integer that drives an array allocation, so an unbounded
     // value would let a hostile or corrupt server force a multi-gigabyte allocation (OOM) up front.
     // 65535 is far above any realistic result-set width while keeping the pre-allocation small.
     private const int MaxColumnCount = 65535;
@@ -25,7 +25,7 @@ internal static class TextResultParser
         CancellationToken cancellationToken
     )
     {
-        (OkResult? ok, List<ColumnDefinition>? columns) = await ReadResultSetHeaderAsync(
+        (OkResult? ok, ColumnDefinition[]? columns) = await ReadResultSetHeaderAsync(
                 firstPayload,
                 reader,
                 connectionId,
@@ -50,15 +50,17 @@ internal static class TextResultParser
         byte[] firstPayload,
         PacketReader reader,
         uint? connectionId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool includeColumnNames = true
     )
     {
-        (OkResult? ok, List<ColumnDefinition>? columns) = await ReadResultSetHeaderAsync(
+        (OkResult? ok, ColumnDefinition[]? columns) = await ReadResultSetHeaderAsync(
                 firstPayload,
                 reader,
                 connectionId,
                 okTerminatesColumns: true,
-                cancellationToken
+                cancellationToken,
+                includeColumnNames
             )
             .ConfigureAwait(false);
         return ok is { } okResult
@@ -72,14 +74,16 @@ internal static class TextResultParser
     public static StreamingQueryResult ReadStreaming(
         byte[] firstPayload,
         PacketReader reader,
-        uint? connectionId
+        uint? connectionId,
+        bool includeColumnNames = true
     )
     {
-        (OkResult? ok, List<ColumnDefinition>? columns) = ReadResultSetHeader(
+        (OkResult? ok, ColumnDefinition[]? columns) = ReadResultSetHeader(
             firstPayload,
             reader,
             connectionId,
-            okTerminatesColumns: true
+            okTerminatesColumns: true,
+            includeColumnNames
         );
         return ok is { } okResult
             ? StreamingQueryResult.FromOk(okResult)
@@ -93,15 +97,17 @@ internal static class TextResultParser
         byte[] firstPayload,
         PacketReader reader,
         uint? connectionId,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool includeColumnNames = true
     )
     {
-        (OkResult? ok, List<ColumnDefinition>? columns) = await ReadResultSetHeaderAsync(
+        (OkResult? ok, ColumnDefinition[]? columns) = await ReadResultSetHeaderAsync(
                 firstPayload,
                 reader,
                 connectionId,
                 okTerminatesColumns: false,
-                cancellationToken
+                cancellationToken,
+                includeColumnNames
             )
             .ConfigureAwait(false);
         return ok is { } okResult
@@ -115,14 +121,16 @@ internal static class TextResultParser
     public static StreamingQueryResult ReadBinaryStreaming(
         byte[] firstPayload,
         PacketReader reader,
-        uint? connectionId
+        uint? connectionId,
+        bool includeColumnNames = true
     )
     {
-        (OkResult? ok, List<ColumnDefinition>? columns) = ReadResultSetHeader(
+        (OkResult? ok, ColumnDefinition[]? columns) = ReadResultSetHeader(
             firstPayload,
             reader,
             connectionId,
-            okTerminatesColumns: false
+            okTerminatesColumns: false,
+            includeColumnNames
         );
         return ok is { } okResult
             ? StreamingQueryResult.FromOk(okResult)
@@ -134,7 +142,7 @@ internal static class TextResultParser
 
     public static QueryResult Read(byte[] firstPayload, PacketReader reader, uint? connectionId)
     {
-        (OkResult? ok, List<ColumnDefinition>? columns) = ReadResultSetHeader(
+        (OkResult? ok, ColumnDefinition[]? columns) = ReadResultSetHeader(
             firstPayload,
             reader,
             connectionId,
@@ -163,13 +171,14 @@ internal static class TextResultParser
     /// </summary>
     private static async ValueTask<(
         OkResult? Ok,
-        List<ColumnDefinition>? Columns
+        ColumnDefinition[]? Columns
     )> ReadResultSetHeaderAsync(
         byte[] firstPayload,
         PacketReader reader,
         uint? connectionId,
         bool okTerminatesColumns,
-        CancellationToken cancellationToken
+        CancellationToken cancellationToken,
+        bool includeColumnNames = true
     )
     {
         ArgumentNullException.ThrowIfNull(firstPayload);
@@ -198,31 +207,28 @@ internal static class TextResultParser
         }
 
         int columnCount = ReadColumnCount(firstPayload);
-        var columns = new List<ColumnDefinition>(columnCount);
+        var columns = new ColumnDefinition[columnCount];
         int remainingMetadata = PacketReader.MaxMetadataBlockLength;
         for (int i = 0; i < columnCount; i++)
         {
-            byte[] columnPayload = await reader
-                .ReadPayloadAsync(
-                    Math.Min(PacketReader.MaxMetadataPayloadLength, remainingMetadata),
-                    cancellationToken
-                )
+            using var columnPayload = await reader
+                .ReadMetadataAsync(remainingMetadata, cancellationToken)
                 .ConfigureAwait(false);
-            if (ResultPacket.IsError(columnPayload))
+            if (ResultPacket.IsError(columnPayload.Span))
             {
-                throw ResultPacket.ReadError(columnPayload, connectionId);
+                throw ResultPacket.ReadError(columnPayload.Span, connectionId);
             }
 
             remainingMetadata -= columnPayload.Length;
-            columns.Add(ReadColumnDefinition(columnPayload));
+            columns[i] = ReadColumnDefinition(columnPayload.Span, includeColumnNames);
         }
 
-        byte[] columnsTerminator = await reader
-            .ReadPayloadAsync(PacketReader.MaxMetadataPayloadLength, cancellationToken)
+        using var columnsTerminator = await reader
+            .ReadMetadataAsync(PacketReader.MaxMetadataPayloadLength, cancellationToken)
             .ConfigureAwait(false);
         bool terminated =
-            ResultPacket.IsEndOfResultSet(columnsTerminator)
-            || (okTerminatesColumns && ResultPacket.IsOk(columnsTerminator));
+            ResultPacket.IsEndOfResultSet(columnsTerminator.Span)
+            || (okTerminatesColumns && ResultPacket.IsOk(columnsTerminator.Span));
         if (!terminated)
         {
             throw new MalformedPacketException(
@@ -235,11 +241,12 @@ internal static class TextResultParser
         return (null, columns);
     }
 
-    private static (OkResult? Ok, List<ColumnDefinition>? Columns) ReadResultSetHeader(
+    private static (OkResult? Ok, ColumnDefinition[]? Columns) ReadResultSetHeader(
         byte[] firstPayload,
         PacketReader reader,
         uint? connectionId,
-        bool okTerminatesColumns
+        bool okTerminatesColumns,
+        bool includeColumnNames = true
     )
     {
         ArgumentNullException.ThrowIfNull(firstPayload);
@@ -268,26 +275,24 @@ internal static class TextResultParser
         }
 
         int columnCount = ReadColumnCount(firstPayload);
-        var columns = new List<ColumnDefinition>(columnCount);
+        var columns = new ColumnDefinition[columnCount];
         int remainingMetadata = PacketReader.MaxMetadataBlockLength;
         for (int i = 0; i < columnCount; i++)
         {
-            byte[] columnPayload = reader.ReadPayload(
-                Math.Min(PacketReader.MaxMetadataPayloadLength, remainingMetadata)
-            );
-            if (ResultPacket.IsError(columnPayload))
+            using var columnPayload = reader.ReadMetadata(remainingMetadata);
+            if (ResultPacket.IsError(columnPayload.Span))
             {
-                throw ResultPacket.ReadError(columnPayload, connectionId);
+                throw ResultPacket.ReadError(columnPayload.Span, connectionId);
             }
 
             remainingMetadata -= columnPayload.Length;
-            columns.Add(ReadColumnDefinition(columnPayload));
+            columns[i] = ReadColumnDefinition(columnPayload.Span, includeColumnNames);
         }
 
-        byte[] columnsTerminator = reader.ReadPayload(PacketReader.MaxMetadataPayloadLength);
+        using var columnsTerminator = reader.ReadMetadata(PacketReader.MaxMetadataPayloadLength);
         bool terminated =
-            ResultPacket.IsEndOfResultSet(columnsTerminator)
-            || (okTerminatesColumns && ResultPacket.IsOk(columnsTerminator));
+            ResultPacket.IsEndOfResultSet(columnsTerminator.Span)
+            || (okTerminatesColumns && ResultPacket.IsOk(columnsTerminator.Span));
         if (!terminated)
         {
             throw new MalformedPacketException(
@@ -328,15 +333,18 @@ internal static class TextResultParser
         return (int)value;
     }
 
-    internal static ColumnDefinition ReadColumnDefinition(ReadOnlySpan<byte> payload)
+    internal static ColumnDefinition ReadColumnDefinition(
+        ReadOnlySpan<byte> payload,
+        bool includeColumnNames = true
+    )
     {
         var reader = new ProtocolReader(payload);
-        string catalog = ReadLengthEncodedString(ref reader);
-        string schema = ReadLengthEncodedString(ref reader);
-        string table = ReadLengthEncodedString(ref reader);
-        string originalTable = ReadLengthEncodedString(ref reader);
-        string name = ReadLengthEncodedString(ref reader);
-        string originalName = ReadLengthEncodedString(ref reader);
+        string catalog = ReadColumnString(ref reader, includeColumnNames);
+        string schema = ReadColumnString(ref reader, includeColumnNames);
+        string table = ReadColumnString(ref reader, includeColumnNames);
+        string originalTable = ReadColumnString(ref reader, includeColumnNames);
+        string name = ReadColumnString(ref reader, includeColumnNames);
+        string originalName = ReadColumnString(ref reader, includeColumnNames);
         ulong fixedLength = reader.ReadLengthEncodedInteger();
         if (fixedLength != 0x0C)
         {
@@ -397,9 +405,17 @@ internal static class TextResultParser
         return values;
     }
 
-    private static string ReadLengthEncodedString(ref ProtocolReader reader) =>
-        reader.ReadLengthEncodedString(Encoding.UTF8, out bool isNull)
-        ?? throw new MalformedPacketException(
-            "Column definition contained NULL where a string was required."
-        );
+    private static string ReadColumnString(ref ProtocolReader reader, bool includeColumnNames)
+    {
+        // Scalar commands still validate every field and consume the full metadata block.
+        var bytes = reader.ReadLengthEncodedBytes(out bool isNull);
+        if (isNull)
+        {
+            throw new MalformedPacketException(
+                "Column definition contained NULL where a string was required."
+            );
+        }
+
+        return includeColumnNames ? Encoding.UTF8.GetString(bytes) : string.Empty;
+    }
 }

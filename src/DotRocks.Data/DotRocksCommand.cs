@@ -164,8 +164,9 @@ public sealed class DotRocksCommand : DbCommand
     /// <inheritdoc />
     public override object? ExecuteScalar()
     {
-        using DbDataReader reader = ExecuteDbDataReader(
-            CommandBehavior.SingleResult | CommandBehavior.SingleRow
+        using DbDataReader reader = ExecuteReaderCore(
+            CommandBehavior.SingleResult | CommandBehavior.SingleRow,
+            includeColumnNames: false
         );
         if (!reader.Read())
         {
@@ -214,8 +215,9 @@ public sealed class DotRocksCommand : DbCommand
     /// <inheritdoc />
     public override async Task<object?> ExecuteScalarAsync(CancellationToken cancellationToken)
     {
-        DbDataReader reader = await ExecuteDbDataReaderAsync(
+        DbDataReader reader = await ExecuteReaderCoreAsync(
                 CommandBehavior.SingleResult | CommandBehavior.SingleRow,
+                includeColumnNames: false,
                 cancellationToken
             )
             .ConfigureAwait(false);
@@ -235,12 +237,15 @@ public sealed class DotRocksCommand : DbCommand
     protected override DbParameter CreateDbParameter() => new DotRocksParameter();
 
     /// <inheritdoc />
+    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior) =>
+        ExecuteReaderCore(behavior, includeColumnNames: true);
+
     [SuppressMessage(
         "Reliability",
         "CA2000:Dispose objects before losing scope",
         Justification = "Ownership of the operation scope transfers to the returned reader when a result set is produced, so the reader disposes it; the finally block disposes it on every other path."
     )]
-    protected override DbDataReader ExecuteDbDataReader(CommandBehavior behavior)
+    private DotRocksDataReader ExecuteReaderCore(CommandBehavior behavior, bool includeColumnNames)
     {
         if (_connection is null)
         {
@@ -275,8 +280,8 @@ public sealed class DotRocksCommand : DbCommand
                 operation
             );
             StreamingQueryResult result = preparedValues is not null
-                ? operation.Physical.ExecuteCached(commandText, preparedValues)
-                : operation.Physical.ExecuteQueryStreaming(commandText);
+                ? operation.Physical.ExecuteCached(commandText, preparedValues, includeColumnNames)
+                : operation.Physical.ExecuteQueryStreaming(commandText, includeColumnNames);
             var reader = new DotRocksDataReader(result, _connection, behavior);
             if (result.HasResultSet)
             {
@@ -330,13 +335,19 @@ public sealed class DotRocksCommand : DbCommand
     }
 
     /// <inheritdoc />
+    protected override Task<DbDataReader> ExecuteDbDataReaderAsync(
+        CommandBehavior behavior,
+        CancellationToken cancellationToken
+    ) => ExecuteReaderCoreAsync(behavior, includeColumnNames: true, cancellationToken);
+
     [SuppressMessage(
         "Reliability",
         "CA2000:Dispose objects before losing scope",
         Justification = "Ownership of the operation scope transfers to the returned reader when a result set is produced, so the reader disposes it; the finally block disposes it on every other path."
     )]
-    protected override async Task<DbDataReader> ExecuteDbDataReaderAsync(
+    private async Task<DbDataReader> ExecuteReaderCoreAsync(
         CommandBehavior behavior,
+        bool includeColumnNames,
         CancellationToken cancellationToken
     )
     {
@@ -378,13 +389,22 @@ public sealed class DotRocksCommand : DbCommand
             if (preparedValues is not null)
             {
                 result = await operation
-                    .Physical.ExecuteCachedAsync(commandText, preparedValues, scope.Token)
+                    .Physical.ExecuteCachedAsync(
+                        commandText,
+                        preparedValues,
+                        includeColumnNames,
+                        scope.Token
+                    )
                     .ConfigureAwait(false);
             }
             else
             {
                 result = await operation
-                    .Physical.ExecuteQueryStreamingAsync(commandText, scope.Token)
+                    .Physical.ExecuteQueryStreamingAsync(
+                        commandText,
+                        includeColumnNames,
+                        scope.Token
+                    )
                     .ConfigureAwait(false);
             }
 

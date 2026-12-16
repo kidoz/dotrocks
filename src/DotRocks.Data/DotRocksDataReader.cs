@@ -37,7 +37,7 @@ public sealed partial class DotRocksDataReader
 {
     private const ushort NotNullColumnFlag = 0x0001;
     private readonly IReadOnlyList<QueryResult>? _bufferedResults;
-    private readonly StreamingQueryResult? _streamingResult;
+    private readonly long _streamingRecordsAffected;
     private readonly ResultRowReader? _rowReader;
     private IReadOnlyList<ColumnDefinition> _columns;
     private readonly DotRocksConnection? _connection;
@@ -86,7 +86,7 @@ public sealed partial class DotRocksDataReader
         CommandBehavior behavior = CommandBehavior.Default
     )
     {
-        _streamingResult = result;
+        _streamingRecordsAffected = result.RecordsAffected;
         _rowReader = result.RowReader;
         _rowReader?.EnableRowReuse();
         if ((behavior & CommandBehavior.SequentialAccess) != 0)
@@ -141,7 +141,7 @@ public sealed partial class DotRocksDataReader
     /// closes. No other command can be sent on the connection in the meantime.
     /// </summary>
     internal bool HasPendingResult =>
-        !_isConsumed && !_connectionCompletionReported && _streamingResult?.HasResultSet == true;
+        !_isConsumed && !_connectionCompletionReported && _rowReader is not null;
 
     /// <inheritdoc />
     public override int RecordsAffected =>
@@ -971,7 +971,7 @@ public sealed partial class DotRocksDataReader
 
     private bool HasStreamingRows()
     {
-        if (_streamingResult?.HasResultSet != true || _isConsumed || SuppressesRows)
+        if (_rowReader is null || _isConsumed || SuppressesRows)
         {
             return false;
         }
@@ -1016,11 +1016,7 @@ public sealed partial class DotRocksDataReader
         // and remains open and usable. Only a drain failure (I/O or protocol fault) retires the
         // connection.
         bool reusable = true;
-        if (
-            !_isConsumed
-            && !_connectionCompletionReported
-            && _streamingResult?.HasResultSet == true
-        )
+        if (HasPendingResult)
         {
             reusable = TryDrainStreamingRows();
         }
@@ -1034,11 +1030,7 @@ public sealed partial class DotRocksDataReader
         if (!_isClosed)
         {
             bool reusable = true;
-            if (
-                !_isConsumed
-                && !_connectionCompletionReported
-                && _streamingResult?.HasResultSet == true
-            )
+            if (HasPendingResult)
             {
                 reusable = await TryDrainStreamingRowsAsync().ConfigureAwait(false);
             }
@@ -1369,7 +1361,7 @@ public sealed partial class DotRocksDataReader
 
     private long RecordsAffectedCore =>
         _bufferedResults is null
-            ? _streamingResult?.RecordsAffected ?? -1
+            ? _streamingRecordsAffected
             : QueryResult.SumRecordsAffected(_bufferedResults);
 
     private void ReportConnectionCompletion(bool reusable)

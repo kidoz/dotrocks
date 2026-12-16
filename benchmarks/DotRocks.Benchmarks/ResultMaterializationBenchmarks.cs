@@ -32,11 +32,13 @@ public class ResultMaterializationBenchmarks
     public const int RowCount = 256;
 
     private byte[] _resultSetPackets = [];
+    private byte[] _scalarPackets = [];
     private ColumnDefinition[] _columns = [];
 
     [GlobalSetup]
     public void Setup()
     {
+        _scalarPackets = BuildScalarPackets();
         _columns =
         [
             Column("id", ColumnType.LongLong, length: 20),
@@ -94,6 +96,48 @@ public class ResultMaterializationBenchmarks
             checksum += ReadValues(reader);
         }
         return checksum;
+    }
+
+    [Benchmark]
+    public async Task<object> MaterializeScalarAsync()
+    {
+        using var stream = new MemoryStream(_scalarPackets, writable: false);
+        var result = await TextResultParser.ReadStreamingAsync(
+            [1],
+            new PacketReader(stream),
+            null,
+            CancellationToken.None,
+            includeColumnNames: false
+        );
+        await using var reader = new DotRocksDataReader(result);
+        if (!await reader.ReadAsync())
+        {
+            throw new InvalidOperationException("The scalar result was empty.");
+        }
+        return reader.GetValue(0);
+    }
+
+    private static byte[] BuildScalarPackets()
+    {
+        // Long aliases make accidental metadata copies visible in the allocation budget.
+        using var stream = new MemoryStream();
+        var writer = new PacketWriter(stream);
+        using var column = new ProtocolWriter();
+        column.WriteLengthEncodedString("def", Encoding.UTF8);
+        column.WriteBytes([0, 0, 0]); // Empty schema, table and original table.
+        string alias = new('x', 512);
+        column.WriteLengthEncodedString(alias, Encoding.UTF8);
+        column.WriteLengthEncodedString(alias, Encoding.UTF8);
+        column.WriteLengthEncodedInteger(12);
+        column.WriteFixedInteger(33, 2);
+        column.WriteFixedInteger(11, 4);
+        column.WriteByte((byte)ColumnType.Long);
+        column.WriteFixedInteger(0, 5); // Flags, decimals and filler.
+        writer.WritePayload(column.WrittenSpan);
+        writer.WritePayload([0xFE, 0, 0, 2, 0]);
+        writer.WritePayload([2, (byte)'4', (byte)'2']);
+        writer.WritePayload([0xFE, 0, 0, 2, 0]);
+        return stream.ToArray();
     }
 
     private DotRocksDataReader CreateReader(Stream stream)

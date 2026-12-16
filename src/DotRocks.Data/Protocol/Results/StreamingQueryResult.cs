@@ -1,6 +1,6 @@
 namespace DotRocks.Data.Protocol.Results;
 
-internal sealed class StreamingQueryResult
+internal readonly struct StreamingQueryResult
 {
     private StreamingQueryResult(
         IReadOnlyList<ColumnDefinition> columns,

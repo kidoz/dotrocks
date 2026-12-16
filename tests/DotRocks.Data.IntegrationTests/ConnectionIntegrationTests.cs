@@ -256,6 +256,40 @@ public sealed class ConnectionIntegrationTests
         }
     }
 
+    [Theory]
+    [InlineData(DotRocksParameterMode.Auto)]
+    [InlineData(DotRocksParameterMode.ServerPrepared)]
+    public async Task ScalarThenSingleRowReader_PreservesColumnNames(DotRocksParameterMode mode)
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        var token = TestContext.Current.CancellationToken;
+        using var connection = new DotRocksConnection(IntegrationTestEnvironment.ConnectionString);
+        await connection.OpenAsync(token).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.ParameterMode = mode;
+        if (mode == DotRocksParameterMode.ServerPrepared)
+        {
+            command.CommandText = "SELECT CAST(? AS INT) AS answer, 'text' AS label";
+        }
+        else
+        {
+            command.CommandText = "SELECT CAST(@value AS INT) AS answer, 'text' AS label";
+        }
+        var parameter = new DotRocksParameter { ParameterName = "value", Value = 42 };
+        command.Parameters.Add(parameter);
+        Assert.Equal(42, await command.ExecuteScalarAsync(token).ConfigureAwait(true));
+
+        parameter.Value = 43;
+        using var reader = await command
+            .ExecuteReaderAsync(CommandBehavior.SingleRow | CommandBehavior.SingleResult, token)
+            .ConfigureAwait(true);
+        Assert.Equal("answer", reader.GetName(0));
+        Assert.Equal("label", reader.GetName(1));
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        Assert.Equal(43, reader.GetInt32(0));
+        Assert.Equal("text", reader.GetString(1));
+    }
+
     [Fact]
     public async Task ServerPrepared_ReusesCachedStatementAcrossExecutions()
     {

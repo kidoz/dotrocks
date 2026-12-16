@@ -175,6 +175,12 @@ internal static class PerformanceBudgetCatalog
                     MaxMeanNanoseconds: 20_000,
                     MaxAllocatedBytes: 16_384
                 ),
+                // Include reader setup and disposal, but catch copying the 1 KiB of aliases.
+                ["MaterializeScalarAsync"] = new(
+                    "MaterializeScalarAsync",
+                    MaxMeanNanoseconds: 10_000,
+                    MaxAllocatedBytes: 1_536
+                ),
                 // 256 typed rows. Allow the strings and per-reader setup, but catch a
                 // new row array, numeric boxes or async task on every read.
                 ["MaterializeRows"] = new(
