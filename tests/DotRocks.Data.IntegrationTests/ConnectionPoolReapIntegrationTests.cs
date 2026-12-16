@@ -9,6 +9,70 @@ namespace DotRocks.Data.IntegrationTests;
 public sealed class ConnectionPoolReapIntegrationTests
 {
     [Fact]
+    public async Task Lease_ValidatesOnlyTheSelectedIdleConnection()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        var token = TestContext.Current.CancellationToken;
+        var options = DotRocksConnectionOptions.Parse(BuildPoolingConnectionString());
+        DotRocksConnectionPool.Clear(options);
+        try
+        {
+            var pool = DotRocksConnectionPool.GetPool(options);
+            using var first = await pool.LeaseAsync(token).ConfigureAwait(true);
+            using var second = await pool.LeaseAsync(token).ConfigureAwait(true);
+            first.Return(reusable: true);
+            second.Return(reusable: true);
+
+            // Simulate a failure behind the FIFO head. Neither leasing nor returning the
+            // healthy head should scan the queue. The next lease must skip the broken socket.
+            second.PhysicalConnection.MarkBroken();
+            using var head = await pool.LeaseAsync(token).ConfigureAwait(true);
+            Assert.Same(first.PhysicalConnection, head.PhysicalConnection);
+            Assert.Equal(1, pool.IdleCount);
+            head.Return(reusable: true);
+            Assert.Equal(2, pool.IdleCount);
+
+            using var next = await pool.LeaseAsync(token).ConfigureAwait(true);
+            Assert.Same(first.PhysicalConnection, next.PhysicalConnection);
+            Assert.Equal(0, pool.IdleCount);
+        }
+        finally
+        {
+            DotRocksConnectionPool.Clear(options);
+        }
+    }
+
+    [Fact]
+    public async Task Lease_ExpiresOldestIdleConnectionDownToMinimum()
+    {
+        IntegrationTestEnvironment.SkipUnlessEnabled();
+        var token = TestContext.Current.CancellationToken;
+        // A zero interval on internal options expires entries immediately without a timer race.
+        var options = DotRocksConnectionOptions.Parse(BuildPoolingConnectionString()) with
+        {
+            MinimumPoolSize = 1,
+            ConnectionIdleTimeout = TimeSpan.Zero,
+        };
+        try
+        {
+            var pool = DotRocksConnectionPool.GetPool(options);
+            using var first = await pool.LeaseAsync(token).ConfigureAwait(true);
+            using var second = await pool.LeaseAsync(token).ConfigureAwait(true);
+            first.Return(reusable: true);
+            second.Return(reusable: true);
+
+            using var next = await pool.LeaseAsync(token).ConfigureAwait(true);
+            Assert.True(first.PhysicalConnection.IsBroken);
+            Assert.Same(second.PhysicalConnection, next.PhysicalConnection);
+            Assert.Equal(0, pool.IdleCount);
+        }
+        finally
+        {
+            DotRocksConnectionPool.Clear(options);
+        }
+    }
+
+    [Fact]
     public async Task Eviction_WithOutstandingLease_DoesNotReapPool()
     {
         // The unit tests cover the dormant-pool reap path but cannot hold a real lease (that needs a

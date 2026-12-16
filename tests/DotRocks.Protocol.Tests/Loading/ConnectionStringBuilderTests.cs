@@ -41,6 +41,8 @@ public sealed class ConnectionStringBuilderTests
 
     [Theory]
     [InlineData("Ssl Mode=Disabled;SslMode=Required")]
+    [InlineData("SSL REVOCATION CHECK=Online;revocation=Offline")]
+    [InlineData("HOST=a;data source=b")]
     [InlineData("Server=a;Host=b")]
     [InlineData("Password=private-one;Pwd=private-two")]
     [InlineData("Connection Timeout=1;Timeout=2")]
@@ -50,6 +52,19 @@ public sealed class ConnectionStringBuilderTests
             DotRocksConnectionOptions.Parse(value)
         );
         Assert.DoesNotContain("private-", exception.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TlsKeywords_DifferingOnlyByCaseUseTheLastValue()
+    {
+        var options = DotRocksConnectionOptions.Parse(
+            "Ssl Mode=Disabled;SSL MODE=Required;Ssl Revocation Check=Offline;SSL REVOCATION CHECK=Online"
+        );
+        Assert.Equal(DotRocksSslMode.Required, options.SslMode);
+        Assert.Equal(
+            System.Security.Cryptography.X509Certificates.X509RevocationMode.Online,
+            options.SslRevocationMode
+        );
     }
 
     [Fact]

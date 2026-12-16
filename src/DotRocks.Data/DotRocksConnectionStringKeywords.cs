@@ -13,6 +13,8 @@ namespace DotRocks.Data;
 /// </summary>
 internal static class DotRocksConnectionStringKeywords
 {
+    // DbConnectionStringBuilder matches keys case-insensitively. Register each spelling
+    // only once so a single key cannot count as two aliases during validation.
     private static readonly FrozenDictionary<string, ImmutableArray<string>> AliasesByCanonical =
         new Dictionary<string, ImmutableArray<string>>(StringComparer.Ordinal)
         {
@@ -26,15 +28,9 @@ internal static class DotRocksConnectionStringKeywords
             ["Minimum Pool Size"] = ["Minimum Pool Size", "Min Pool Size"],
             ["Maximum Pool Size"] = ["Maximum Pool Size", "Max Pool Size"],
             ["Connection Idle Timeout"] = ["Connection Idle Timeout", "Idle Timeout"],
-            ["Ssl Mode"] = ["Ssl Mode", "SSL Mode", "SslMode"],
+            ["Ssl Mode"] = ["Ssl Mode", "SslMode"],
             ["Trust Server Certificate"] = ["Trust Server Certificate", "TrustServerCertificate"],
-            ["Ssl Revocation Check"] =
-            [
-                "Ssl Revocation Check",
-                "SSL Revocation Check",
-                "SslRevocationCheck",
-                "Revocation",
-            ],
+            ["Ssl Revocation Check"] = ["Ssl Revocation Check", "SslRevocationCheck", "Revocation"],
             ["Allow Insecure Stream Load"] =
             [
                 "Allow Insecure Stream Load",
@@ -91,20 +87,27 @@ internal static class DotRocksConnectionStringKeywords
     {
         foreach ((string canonical, ImmutableArray<string> aliases) in AliasesByCanonical)
         {
-            // Some historical spellings differ only by case; those are one key to the BCL parser.
-            int count = aliases
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .Count(builder.ContainsKey);
-            if (count > 1)
+            bool found = false;
+            foreach (string alias in aliases)
             {
-                throw new ArgumentException(
-                    $"Multiple aliases for '{canonical}' are not supported.",
-                    nameof(builder)
-                );
+                if (!builder.ContainsKey(alias))
+                {
+                    continue;
+                }
+
+                if (found)
+                {
+                    throw new ArgumentException(
+                        $"Multiple aliases for '{canonical}' are not supported.",
+                        nameof(builder)
+                    );
+                }
+
+                found = true;
             }
         }
 
-        foreach (string keyword in builder.Keys.Cast<string>())
+        foreach (string keyword in builder.Keys)
         {
             if (!AcceptedSpellings.Contains(keyword))
             {

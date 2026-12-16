@@ -186,7 +186,6 @@ internal sealed class DotRocksConnectionPool : IDisposable
                 {
                     if (!_isDisposed)
                     {
-                        PruneExpiredIdleConnections();
                         _idleConnections.Enqueue(
                             new PooledPhysicalConnection(physicalConnection, DateTimeOffset.UtcNow)
                         );
@@ -341,22 +340,38 @@ internal sealed class DotRocksConnectionPool : IDisposable
 
     private DotRocksPhysicalConnection? TryTakeIdleConnection()
     {
-        lock (_gate)
+        while (true)
         {
-            PruneExpiredIdleConnections();
-            while (_idleConnections.TryDequeue(out PooledPhysicalConnection? pooled))
+            PooledPhysicalConnection pooled;
+            bool expired;
+            lock (_gate)
             {
-                if (pooled.Connection.IsReusable)
+                if (!_idleConnections.TryDequeue(out pooled))
                 {
-                    return pooled.Connection;
+                    return null;
                 }
 
-                pooled.Connection.Dispose();
+                expired = IsIdleExpired(pooled, _idleConnections.Count, DateTimeOffset.UtcNow);
             }
-        }
 
-        return null;
+            // Dequeue gives this lease exclusive ownership. Poll only its socket, outside
+            // the gate. The eviction timer handles idle entries that nobody leases.
+            if (!expired && pooled.Connection.IsReusable)
+            {
+                return pooled.Connection;
+            }
+
+            pooled.Connection.Dispose();
+        }
     }
+
+    private bool IsIdleExpired(
+        PooledPhysicalConnection pooled,
+        int remaining,
+        DateTimeOffset now
+    ) =>
+        remaining >= _options.MinimumPoolSize
+        && now - pooled.ReturnedAt >= _options.ConnectionIdleTimeout;
 
     private void PruneExpiredIdleConnections()
     {
@@ -374,10 +389,7 @@ internal sealed class DotRocksConnectionPool : IDisposable
         for (int i = 0; i < toExamine; i++)
         {
             PooledPhysicalConnection pooled = _idleConnections.Dequeue();
-            bool expired =
-                retained > _options.MinimumPoolSize
-                && now - pooled.ReturnedAt >= _options.ConnectionIdleTimeout;
-            if (expired || !pooled.Connection.IsReusable)
+            if (IsIdleExpired(pooled, retained - 1, now) || !pooled.Connection.IsReusable)
             {
                 pooled.Connection.Dispose();
                 retained--;
@@ -398,7 +410,7 @@ internal sealed class DotRocksConnectionPool : IDisposable
             }
 
             _isDisposed = true;
-            while (_idleConnections.TryDequeue(out PooledPhysicalConnection? pooled))
+            while (_idleConnections.TryDequeue(out PooledPhysicalConnection pooled))
             {
                 pooled.Connection.Dispose();
             }
@@ -413,7 +425,7 @@ internal sealed class DotRocksConnectionPool : IDisposable
         // instead complete normally as outstanding leases are returned.
     }
 
-    private sealed record PooledPhysicalConnection(
+    private readonly record struct PooledPhysicalConnection(
         DotRocksPhysicalConnection Connection,
         DateTimeOffset ReturnedAt
     );
