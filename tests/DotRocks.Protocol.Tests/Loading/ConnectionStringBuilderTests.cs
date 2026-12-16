@@ -192,6 +192,33 @@ public sealed class ConnectionStringBuilderTests
     }
 
     [Fact]
+    public void CanonicalConnectionString_ReflectsCopiedOptionsAndPreservesQuoting()
+    {
+        var original = DotRocksConnectionOptions.Parse(
+            "Server=host;Password=old-secret;Database=original;Ssl Mode=Required"
+        );
+        var copy = original with
+        {
+            Password = "new;secret",
+            Database = "warehouse;Ssl Mode=Disabled",
+        };
+
+        var parsed = DotRocksConnectionOptions.Parse(copy.ConnectionString);
+        Assert.Equal(copy.Database, parsed.Database);
+        Assert.Equal(copy.Password, parsed.Password);
+        Assert.Equal(DotRocksSslMode.Required, parsed.SslMode);
+        Assert.DoesNotContain(
+            "secret",
+            copy.ToRedactedConnectionString(),
+            StringComparison.Ordinal
+        );
+        Assert.Equal(
+            "original",
+            DotRocksConnectionOptions.Parse(original.ConnectionString).Database
+        );
+    }
+
+    [Fact]
     public void ConnectionOptions_ToString_RedactsPasswordAndConnectionString()
     {
         DotRocksConnectionOptions options = DotRocksConnectionOptions.Parse(

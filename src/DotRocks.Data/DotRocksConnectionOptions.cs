@@ -26,12 +26,15 @@ internal sealed record DotRocksConnectionOptions(
     bool AllowInsecureStreamLoad,
     int MaxConnectionRetries,
     TimeSpan ConnectionRetryDelay,
-    string ConnectionString,
     DotRocksServerVersion? ServerCompatibilityLevel,
     TimeSpan ConnectionLifetime
 )
 {
     public ImmutableArray<Uri> StreamLoadRedirectOrigins { get; init; } = [];
+
+    // Opening a connection and building its pool key use the typed fields directly.
+    // Serialize only on demand so no second copy of the credentials is retained.
+    public string ConnectionString => BuildConnectionString(Password);
 
     public const string DefaultServer = "127.0.0.1";
     public const int DefaultPort = 9030;
@@ -76,7 +79,6 @@ internal sealed record DotRocksConnectionOptions(
             false,
             DefaultMaxConnectionRetries,
             TimeSpan.FromMilliseconds(DefaultConnectionRetryDelayMilliseconds),
-            string.Empty,
             null,
             TimeSpan.FromSeconds(DefaultConnectionLifetimeSeconds)
         );
@@ -163,7 +165,7 @@ internal sealed record DotRocksConnectionOptions(
             trustServerCertificate,
             streamLoadEndpoint
         );
-        var options = new DotRocksConnectionOptions(
+        return new DotRocksConnectionOptions(
             server,
             port,
             userId,
@@ -181,7 +183,6 @@ internal sealed record DotRocksConnectionOptions(
             allowInsecureStreamLoad,
             maxConnectionRetries,
             TimeSpan.FromMilliseconds(connectionRetryDelayMs),
-            string.Empty,
             serverCompatibilityLevel,
             TimeSpan.FromSeconds(connectionLifetimeSeconds)
         )
@@ -189,13 +190,6 @@ internal sealed record DotRocksConnectionOptions(
             StreamLoadRedirectOrigins = ParseStreamLoadRedirectOrigins(
                 GetString(builder, "Stream Load Redirect Origins", string.Empty)
             ),
-        };
-
-        // The canonical string is derived from the parsed values, so compute it from the
-        // constructed record instead of a third parallel argument list.
-        return options with
-        {
-            ConnectionString = options.BuildConnectionString(password),
         };
     }
 
@@ -208,7 +202,7 @@ internal sealed record DotRocksConnectionOptions(
 
     // The public ADO.NET ConnectionString getter must not return the password (the ODBC/ADO
     // PersistSecurityInfo=false convention): the password is omitted entirely so logging the getter
-    // cannot leak the secret. The full credentialed string remains internal for pool keying.
+    // cannot leak the secret. The pool key uses the password field directly.
     public string ToRedactedConnectionString() =>
         BuildConnectionString(string.Empty, redactEndpoint: true);
 

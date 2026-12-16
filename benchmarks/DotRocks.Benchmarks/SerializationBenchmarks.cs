@@ -1,6 +1,7 @@
 using System.Diagnostics.CodeAnalysis;
 using System.Text;
 using BenchmarkDotNet.Attributes;
+using DotRocks.Data;
 using DotRocks.Data.Protocol.Commands;
 using DotRocks.Data.Protocol.Results;
 using DotRocks.Data.Protocol.Serialization;
@@ -23,6 +24,20 @@ public class SerializationBenchmarks
     private static readonly byte[] StringText = Encoding.UTF8.GetBytes("the quick brown fox");
     private static readonly ColumnDefinition IntegerColumn = Column((byte)ColumnType.Long, 11);
     private static readonly ColumnDefinition StringColumn = Column((byte)ColumnType.VarString, 0);
+
+    [Benchmark]
+    [SuppressMessage(
+        "Performance",
+        "CA1822:Mark members as static",
+        Justification = "BenchmarkDotNet requires public instance benchmark methods."
+    )]
+    public string ConstructLogicalConnection()
+    {
+        using var connection = new DotRocksConnection(
+            "Server=127.0.0.1;Port=9030;User ID=bench;Ssl Mode=Required;Pooling=true;Maximum Pool Size=8"
+        );
+        return connection.DataSource;
+    }
 
     [Benchmark]
     [SuppressMessage(

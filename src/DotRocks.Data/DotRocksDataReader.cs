@@ -1103,15 +1103,14 @@ public sealed partial class DotRocksDataReader
 
         // See TryDrainStreamingRows: one second bounds disposal even with an infinite command
         // timeout. An earlier command deadline or cancellation still interrupts the drain.
-        using var drainTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-            drainTimeout.Token,
-            _operationScope?.Token ?? CancellationToken.None
-        );
+        using var drain = _operationScope is { } scope
+            ? CancellationTokenSource.CreateLinkedTokenSource(scope.Token)
+            : new CancellationTokenSource();
+        drain.CancelAfter(TimeSpan.FromSeconds(1));
         _operationScope?.ResumeTimeout();
         try
         {
-            await _rowReader.DrainAsync(linked.Token).ConfigureAwait(false);
+            await _rowReader.DrainAsync(drain.Token).ConfigureAwait(false);
             return true;
         }
         catch (UnsupportedProtocolException)

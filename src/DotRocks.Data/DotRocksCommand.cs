@@ -2,6 +2,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using System.Runtime.CompilerServices;
 using DotRocks.Data.Diagnostics;
 using DotRocks.Data.Protocol.Commands;
 using DotRocks.Data.Protocol.Results;
@@ -338,14 +339,17 @@ public sealed class DotRocksCommand : DbCommand
     protected override Task<DbDataReader> ExecuteDbDataReaderAsync(
         CommandBehavior behavior,
         CancellationToken cancellationToken
-    ) => ExecuteReaderCoreAsync(behavior, includeColumnNames: true, cancellationToken);
+    ) => ExecuteReaderCoreAsync(behavior, includeColumnNames: true, cancellationToken).AsTask();
 
+    // Only the public reader contract needs a Task. Scalar execution awaits the
+    // internal operation once and never exposes its reader or column names.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     [SuppressMessage(
         "Reliability",
         "CA2000:Dispose objects before losing scope",
         Justification = "Ownership of the operation scope transfers to the returned reader when a result set is produced, so the reader disposes it; the finally block disposes it on every other path."
     )]
-    private async Task<DbDataReader> ExecuteReaderCoreAsync(
+    private async ValueTask<DbDataReader> ExecuteReaderCoreAsync(
         CommandBehavior behavior,
         bool includeColumnNames,
         CancellationToken cancellationToken

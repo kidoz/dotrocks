@@ -102,8 +102,10 @@ public sealed class DotRocksDataReaderCancellationTests
         }
     }
 
-    [Fact]
-    public async Task Cancel_DuringRowIteration_CancelsTheStalledRead()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Cancel_DuringRowIteration_CancelsTheStalledRead(bool withCallerToken)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var release = new TaskCompletionSource();
@@ -125,7 +127,9 @@ public sealed class DotRocksDataReaderCancellationTests
             // reader because the operation gate was cleared when the reader was handed back.
             command.CommandTimeout = 0;
 
-            using DbDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(true);
+            using DbDataReader reader = await command
+                .ExecuteReaderAsync(withCallerToken ? ct : CancellationToken.None)
+                .ConfigureAwait(true);
             Assert.True(await reader.ReadAsync(ct).ConfigureAwait(true));
 
             Task<bool> stalledRead = reader.ReadAsync(ct);
@@ -185,8 +189,12 @@ public sealed class DotRocksDataReaderCancellationTests
         }
     }
 
-    [Fact]
-    public async Task DisposeAsync_WhenServerStallsMidResultSet_DoesNotDrainIndefinitely()
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public async Task DisposeAsync_WhenServerStallsMidResultSet_DoesNotDrainIndefinitely(
+        int timeout
+    )
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
         var release = new TaskCompletionSource();
@@ -204,7 +212,7 @@ public sealed class DotRocksDataReaderCancellationTests
             await connection.OpenAsync(ct).ConfigureAwait(true);
             using DbCommand command = connection.CreateCommand();
             command.CommandText = "SELECT value FROM stalled";
-            command.CommandTimeout = 1;
+            command.CommandTimeout = timeout;
 
             DbDataReader reader = await command.ExecuteReaderAsync(ct).ConfigureAwait(true);
             Assert.True(await reader.ReadAsync(ct).ConfigureAwait(true));

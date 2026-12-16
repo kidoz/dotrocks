@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Runtime.CompilerServices;
 using DotRocks.Data.Protocol.Serialization;
 
 namespace DotRocks.Data.Protocol.Framing;
@@ -170,6 +171,7 @@ internal sealed partial class PacketReader
 
     // The first response usually suspends the entire read chain. Each ValueTask is
     // awaited once, so the runtime can reuse its state machine across commands.
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     public async ValueTask<byte[]> ReadPayloadAsync(
         int maximumLength,
         CancellationToken cancellationToken = default
@@ -298,12 +300,13 @@ internal sealed partial class PacketReader
         return accumulator.WrittenSpan.ToArray();
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<PacketHeader> ReadCheckedHeaderAsync(
         CancellationToken cancellationToken
     )
     {
-        PacketHeader header = await ReadHeaderAsync(cancellationToken).ConfigureAwait(false);
-        return CheckSequence(header);
+        await ReadExactAsync(_headerBuffer, cancellationToken).ConfigureAwait(false);
+        return CheckSequence(PacketHeader.Parse(_headerBuffer));
     }
 
     private PacketHeader ReadCheckedHeader() => CheckSequence(ReadHeader());
@@ -328,12 +331,6 @@ internal sealed partial class PacketReader
         {
             IsPayloadTooLarge = true,
         };
-
-    private async ValueTask<PacketHeader> ReadHeaderAsync(CancellationToken cancellationToken)
-    {
-        await ReadExactAsync(_headerBuffer, cancellationToken).ConfigureAwait(false);
-        return PacketHeader.Parse(_headerBuffer);
-    }
 
     private PacketHeader ReadHeader()
     {
@@ -389,6 +386,7 @@ internal sealed partial class PacketReader
         return count;
     }
 
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder))]
     private async ValueTask ReadExactAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         try

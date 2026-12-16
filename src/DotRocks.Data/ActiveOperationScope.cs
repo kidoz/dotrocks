@@ -77,7 +77,7 @@ internal sealed class ActiveOperationScope : IDisposable
     private readonly ActiveOperationGate _gate;
     private readonly CancellationTokenSource _operationCancellation;
     private readonly CancellationTokenSource? _timeoutCancellation;
-    private readonly CancellationTokenSource _linkedCancellation;
+    private readonly CancellationTokenSource? _linkedCancellation;
     private readonly CancellationToken _externalToken;
     private readonly TimeSpan _timeout;
 
@@ -106,19 +106,29 @@ internal sealed class ActiveOperationScope : IDisposable
             timeoutSeconds == 0
                 ? null
                 : new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
-        _linkedCancellation = _timeoutCancellation is null
-            ? CancellationTokenSource.CreateLinkedTokenSource(
+        _operationToken = _operationCancellation.Token;
+        // Only link sources that can fire. With no caller token and no timeout,
+        // Cancel() already owns the only token the operation needs.
+        if (_timeoutCancellation is not null && externalToken.CanBeCanceled)
+        {
+            _linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
                 externalToken,
-                _operationCancellation.Token
-            )
-            : CancellationTokenSource.CreateLinkedTokenSource(
-                externalToken,
-                _operationCancellation.Token,
+                _operationToken,
                 _timeoutCancellation.Token
             );
-
-        _linkedToken = _linkedCancellation.Token;
-        _operationToken = _operationCancellation.Token;
+        }
+        else
+        {
+            var otherToken = _timeoutCancellation?.Token ?? externalToken;
+            if (otherToken.CanBeCanceled)
+            {
+                _linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
+                    _operationToken,
+                    otherToken
+                );
+            }
+        }
+        _linkedToken = _linkedCancellation?.Token ?? _operationToken;
 
         try
         {
@@ -210,7 +220,7 @@ internal sealed class ActiveOperationScope : IDisposable
 
     private void DisposeSources()
     {
-        _linkedCancellation.Dispose();
+        _linkedCancellation?.Dispose();
         _timeoutCancellation?.Dispose();
         _operationCancellation.Dispose();
     }

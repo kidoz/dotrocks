@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Net.Security;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using System.Security.Authentication;
 using System.Security.Cryptography.X509Certificates;
 using DotRocks.Data;
@@ -400,6 +401,7 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
     /// response) and the single exception-translation ladder; any failure that can leave the wire
     /// off a clean packet boundary marks the connection broken.
     /// </summary>
+    [AsyncMethodBuilder(typeof(PoolingAsyncValueTaskMethodBuilder<>))]
     private async ValueTask<T> ExecuteExchangeAsync<T>(
         byte[] payload,
         string ioFailureMessage,

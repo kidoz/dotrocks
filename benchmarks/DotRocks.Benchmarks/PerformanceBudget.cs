@@ -78,6 +78,12 @@ internal static class PerformanceBudgetCatalog
         new ReadOnlyDictionary<string, PerformanceBudget>(
             new Dictionary<string, PerformanceBudget>(StringComparer.Ordinal)
             {
+                // Allow headroom above ~3.1 KB while catching eager serialization (~5.6 KB).
+                ["ConstructLogicalConnection"] = new(
+                    "ConstructLogicalConnection",
+                    MaxMeanNanoseconds: 20_000,
+                    MaxAllocatedBytes: 4_096
+                ),
                 // One 16 KiB cursor plus reader state. Even the smaller 256 KiB case must
                 // fail the allocation budget if the full value is ever copied again.
                 ["StreamBinaryField"] = new(

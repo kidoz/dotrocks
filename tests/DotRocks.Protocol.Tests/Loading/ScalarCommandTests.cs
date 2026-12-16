@@ -11,6 +11,45 @@ namespace DotRocks.Protocol.Tests.Loading;
 public sealed class ScalarCommandTests
 {
     [Theory]
+    [InlineData(0)]
+    [InlineData(30)]
+    public async Task ExecuteScalarAsync_ReusedCommandRecoversAfterServerError(int timeout)
+    {
+        using var server = FakeStarRocksServer.Start(async stream =>
+        {
+            await FakeStarRocksServer.CompleteAuthenticationAsync(stream).ConfigureAwait(true);
+            await FakeStarRocksServer
+                .ReadCommandAndReplyResultSetAsync(stream, "first", "discarded")
+                .ConfigureAwait(true);
+            await FakeStarRocksServer.ReadCommandAndReplyErrorAsync(stream).ConfigureAwait(true);
+            await FakeStarRocksServer
+                .ReadCommandAndReplyResultSetAsync(stream, "last")
+                .ConfigureAwait(true);
+        });
+        using var connection = new DotRocksConnection(server.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken).ConfigureAwait(true);
+        using var command = connection.CreateCommand();
+        command.CommandText = "SELECT value FROM t";
+        command.CommandTimeout = timeout;
+
+        // Exercise the common path with no caller token across a drain, a fault and reuse.
+        Assert.Equal(
+            "first",
+            await command.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(true)
+        );
+        await Assert
+            .ThrowsAsync<DotRocksException>(() =>
+                command.ExecuteScalarAsync(CancellationToken.None)
+            )
+            .ConfigureAwait(true);
+        Assert.Equal(
+            "last",
+            await command.ExecuteScalarAsync(CancellationToken.None).ConfigureAwait(true)
+        );
+        Assert.Equal(1, server.ConnectionCount);
+    }
+
+    [Theory]
     [InlineData(false, false)]
     [InlineData(false, true)]
     [InlineData(true, false)]
