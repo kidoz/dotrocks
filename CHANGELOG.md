@@ -13,6 +13,16 @@ version is derived from the release tag at publish time.
   on native SQL commands. Read columns and offsets in increasing order. Whole-value accessors
   still materialize the requested field, and the logical packet limit still applies.
 
+### Changed
+- Reduce allocations for scalar results by skipping column name decoding and reusing
+  metadata buffers. Reader queries still expose all column names.
+- Reduce allocations for logical connections and async scalar queries by deferring
+  connection-string serialization and reusing asynchronous packet read state.
+- Check only the selected idle connection on pooled opens and avoid scanning the idle
+  queue on return. Reduce allocations when validating connection-string aliases.
+- Reduce allocations for typed text-protocol reads by reusing row storage and numeric
+  cells. Batch small row reads in a 16 KiB window shared across commands on a connection.
+
 ### Fixed
 - Release the pool slot when a lease wait or connection open duration listener throws,
   and propagate the listener failure without retrying it as a pool clear.
