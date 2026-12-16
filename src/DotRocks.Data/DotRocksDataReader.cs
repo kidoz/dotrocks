@@ -4,6 +4,7 @@ using System.Data;
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using DotRocks.Data.Pooling;
 using DotRocks.Data.Protocol;
 using DotRocks.Data.Protocol.Results;
@@ -87,6 +88,7 @@ public sealed partial class DotRocksDataReader
     {
         _streamingResult = result;
         _rowReader = result.RowReader;
+        _rowReader?.EnableRowReuse();
         if ((behavior & CommandBehavior.SequentialAccess) != 0)
         {
             _rowReader?.EnableSequentialAccess();
@@ -334,7 +336,12 @@ public sealed partial class DotRocksDataReader
     /// <inheritdoc />
     public override decimal GetDecimal(int ordinal)
     {
-        object value = GetNonNullValue(ordinal);
+        object cell = GetCell(ordinal);
+        if (cell is StrongBox<decimal> number)
+        {
+            return number.Value;
+        }
+        object value = RequireNonNull(Snapshot(cell));
         return value is DotRocksDecimal dotRocksDecimal
             ? dotRocksDecimal.ToDecimal()
             : Convert.ToDecimal(value, CultureInfo.InvariantCulture);
@@ -357,7 +364,15 @@ public sealed partial class DotRocksDataReader
     }
 
     /// <inheritdoc />
-    public override T GetFieldValue<T>(int ordinal) => (T)GetTypedFieldValue(ordinal, typeof(T))!;
+    public override T GetFieldValue<T>(int ordinal) => GetTypedFieldValue<T>(ordinal);
+
+    private T GetTypedFieldValue<T>(int ordinal)
+    {
+        object cell = GetCell(ordinal);
+        return cell is StrongBox<T> number
+            ? number.Value!
+            : (T)GetTypedFieldValue(ordinal, typeof(T), Snapshot(cell))!;
+    }
 
     /// <inheritdoc />
     public override Task<T> GetFieldValueAsync<T>(int ordinal, CancellationToken cancellationToken)
@@ -401,14 +416,24 @@ public sealed partial class DotRocksDataReader
     /// <inheritdoc />
     public override int GetInt32(int ordinal)
     {
-        object value = GetNonNullValue(ordinal);
+        object cell = GetCell(ordinal);
+        if (cell is StrongBox<int> number)
+        {
+            return number.Value;
+        }
+        object value = RequireNonNull(Snapshot(cell));
         return value is int typed ? typed : Convert.ToInt32(value, CultureInfo.InvariantCulture);
     }
 
     /// <inheritdoc />
     public override long GetInt64(int ordinal)
     {
-        object value = GetNonNullValue(ordinal);
+        object cell = GetCell(ordinal);
+        if (cell is StrongBox<long> number)
+        {
+            return number.Value;
+        }
+        object value = RequireNonNull(Snapshot(cell));
         return value is long typed ? typed : Convert.ToInt64(value, CultureInfo.InvariantCulture);
     }
 
@@ -474,7 +499,13 @@ public sealed partial class DotRocksDataReader
     }
 
     /// <inheritdoc />
-    public override object GetValue(int ordinal)
+    public override object GetValue(int ordinal) => Snapshot(GetCell(ordinal));
+
+    // Mutable cells belong to the reader. Public object access must always return
+    // a snapshot that remains valid after Read advances to the next row.
+    private static object Snapshot(object cell) => cell is IStrongBox number ? number.Value! : cell;
+
+    private object GetCell(int ordinal)
     {
         ValidateReadableRow();
         ValidateOrdinal(ordinal);
@@ -702,17 +733,12 @@ public sealed partial class DotRocksDataReader
             return Read();
         }
 
-        return await ReadStreamingRowAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    private async Task<bool> ReadStreamingRowAsync(CancellationToken cancellationToken)
-    {
         ClearCharacterReader();
         _currentRow = null;
         // Honor cancellation at entry like the buffered path. A cancelled streaming read leaves
         // the result set partially consumed, so the physical connection is mid-stream and must be
         // discarded rather than returned to the pool. (Mid-flight cancellation during a network
-        // read is handled by FetchStreamingRowAsync's catch.)
+        // read is handled by the catch below.)
         if (cancellationToken.IsCancellationRequested)
         {
             _isConsumed = true;
@@ -736,29 +762,9 @@ public sealed partial class DotRocksDataReader
             return true;
         }
 
-        object?[]? row = await FetchStreamingRowAsync(cancellationToken).ConfigureAwait(false);
-        if (row is null)
+        if (_isConsumed || _rowReader is null)
         {
             return false;
-        }
-
-        _rowIndex++;
-        _currentRow = row;
-        return true;
-    }
-
-    private async Task<object?[]?> FetchStreamingRowAsync(CancellationToken cancellationToken)
-    {
-        if (_isConsumed)
-        {
-            return null;
-        }
-
-        if (_rowReader is null)
-        {
-            _isConsumed = true;
-            ReportConnectionCompletion(reusable: true);
-            return null;
         }
 
         _operationScope?.ResumeTimeout();
@@ -770,10 +776,12 @@ public sealed partial class DotRocksDataReader
                 _isConsumed = true;
                 _currentRow = null;
                 ReportConnectionCompletion(reusable: true);
-                return null;
+                return false;
             }
 
-            return row;
+            _rowIndex++;
+            _currentRow = row;
+            return true;
         }
         catch (Exception ex) when (_operationScope?.IsTimeout == true)
         {
@@ -1184,10 +1192,9 @@ public sealed partial class DotRocksDataReader
         return Array.AsReadOnly(columns);
     }
 
-    private object? GetTypedFieldValue(int ordinal, Type requestedType)
+    private object? GetTypedFieldValue(int ordinal, Type requestedType, object value)
     {
         ArgumentNullException.ThrowIfNull(requestedType);
-        object value = GetValue(ordinal);
         if (value == DBNull.Value)
         {
             return GetDbNullFieldValue(requestedType);
@@ -1348,9 +1355,10 @@ public sealed partial class DotRocksDataReader
         throw new InvalidCastException($"Column value cannot be converted to {targetType.Name}.");
     }
 
-    private object GetNonNullValue(int ordinal)
+    private object GetNonNullValue(int ordinal) => RequireNonNull(GetValue(ordinal));
+
+    private static object RequireNonNull(object value)
     {
-        object value = GetValue(ordinal);
         if (value == DBNull.Value)
         {
             throw new InvalidCastException("Column value is NULL.");

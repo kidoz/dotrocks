@@ -73,25 +73,37 @@ public class ResultMaterializationBenchmarks
     public long MaterializeRows()
     {
         using var stream = new MemoryStream(_resultSetPackets, writable: false);
-        ResultRowReader rowReader = ResultRowReader.ForText(
-            new PacketReader(stream),
-            _columns,
-            connectionId: null
-        );
-        using var reader = new DotRocksDataReader(
-            StreamingQueryResult.FromRows(_columns, rowReader)
-        );
-
+        using var reader = CreateReader(stream);
         long checksum = 0;
         while (reader.Read())
         {
-            checksum += reader.GetInt64(0);
-            checksum += reader.GetString(1).Length;
-            checksum += (long)reader.GetDecimal(2);
+            checksum += ReadValues(reader);
         }
-
         return checksum;
     }
+
+    /// <summary>Guards the async reader against allocating a task per row.</summary>
+    [Benchmark]
+    public async Task<long> MaterializeRowsAsync()
+    {
+        using var stream = new MemoryStream(_resultSetPackets, writable: false);
+        using var reader = CreateReader(stream);
+        long checksum = 0;
+        while (await reader.ReadAsync())
+        {
+            checksum += ReadValues(reader);
+        }
+        return checksum;
+    }
+
+    private DotRocksDataReader CreateReader(Stream stream)
+    {
+        var rows = ResultRowReader.ForText(new PacketReader(stream), _columns, connectionId: null);
+        return new DotRocksDataReader(StreamingQueryResult.FromRows(_columns, rows));
+    }
+
+    private static long ReadValues(DotRocksDataReader reader) =>
+        reader.GetInt64(0) + reader.GetString(1).Length + (long)reader.GetDecimal(2);
 
     private static ColumnDefinition Column(
         string name,

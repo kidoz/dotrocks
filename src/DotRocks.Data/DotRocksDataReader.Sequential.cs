@@ -37,7 +37,7 @@ public sealed partial class DotRocksDataReader
     {
         await AccessFieldAsync(ordinal, FieldOperation.Materialize, true, token)
             .ConfigureAwait(false);
-        return (T)GetTypedFieldValue(ordinal, typeof(T))!;
+        return GetTypedFieldValue<T>(ordinal);
     }
 
     /// <inheritdoc />

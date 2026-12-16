@@ -1851,6 +1851,7 @@ public sealed class ConnectionIntegrationTests
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
+        long heapBeforeOpen = GC.GetTotalMemory(forceFullCollection: false);
         long allocatedBeforeOpen = GC.GetTotalAllocatedBytes(precise: true);
 
         using DbCommand command = connection.CreateCommand();
@@ -1896,16 +1897,21 @@ public sealed class ConnectionIntegrationTests
                 + "result set is being retained rather than streamed."
         );
 
-        // Retention, not just allocation rate: a reader that accumulated rows would hold roughly
-        // 100k live objects here, so the managed heap after a collection would grow with the
-        // result set instead of staying flat.
+        // Compare live heap growth across the query. The test host's existing heap can be
+        // larger than all allocations during a streaming read. Keep the reader rooted so
+        // a retained result cannot disappear during the collection. Even a packed long[]
+        // for these rows would cost 800,000 bytes, well above the 512 KiB allowance.
         GC.Collect();
         GC.WaitForPendingFinalizers();
         GC.Collect();
-        long retained = GC.GetTotalMemory(forceFullCollection: false);
+        long retained = GC.GetTotalMemory(forceFullCollection: false) - heapBeforeOpen;
+        GC.KeepAlive(reader);
+        TestContext.Current.TestOutputHelper!.WriteLine(
+            $"Rows {rowCount}, drain allocations {allocatedForDrain} bytes, live heap change {retained} bytes."
+        );
         Assert.True(
-            retained < allocatedForDrain,
-            $"The reader retained {retained.ToString(CultureInfo.InvariantCulture)} byte(s) after draining "
+            retained < 512 * 1024,
+            $"The live heap grew by {retained.ToString(CultureInfo.InvariantCulture)} byte(s) after draining "
                 + $"{rowCount.ToString(CultureInfo.InvariantCulture)} rows, which indicates buffering."
         );
     }

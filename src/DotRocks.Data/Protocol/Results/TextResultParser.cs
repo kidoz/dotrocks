@@ -373,17 +373,20 @@ internal static class TextResultParser
 
     internal static object?[] ReadTextRow(
         ReadOnlySpan<byte> payload,
-        IReadOnlyList<ColumnDefinition> columns
+        IReadOnlyList<ColumnDefinition> columns,
+        object?[]? destination = null
     )
     {
         ArgumentNullException.ThrowIfNull(columns);
 
         var reader = new ProtocolReader(payload);
-        var values = new object?[columns.Count];
+        var values = destination ?? new object?[columns.Count];
         for (int i = 0; i < columns.Count; i++)
         {
             ReadOnlySpan<byte> bytes = reader.ReadLengthEncodedBytes(out bool isNull);
-            values[i] = isNull ? null : ColumnTypeMapper.ParseTextValue(columns[i], bytes);
+            values[i] = isNull
+                ? null
+                : ColumnTypeMapper.ParseTextValue(columns[i], bytes, values[i]);
         }
 
         if (!reader.IsAtEnd)

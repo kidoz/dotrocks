@@ -175,17 +175,17 @@ internal static class PerformanceBudgetCatalog
                     MaxMeanNanoseconds: 20_000,
                     MaxAllocatedBytes: 16_384
                 ),
-                // The read path's per-row allocation guard: 256 rows x 3 columns measured at
-                // ~108,800 B (about 425 B per row) through the typed reader accessors, down from
-                // ~122,400 B before the row payload buffer was pooled. The ceiling is deliberately
-                // tight — allocation is machine-independent, so it catches a regression in per-row
-                // buffering or boxing (120,000 B is roughly a 469 B per-row ceiling) and would
-                // catch losing the pooled payload path. The mean allows for slower hardware and is
-                // not enforced in CI.
+                // 256 typed rows. Allow the strings and per-reader setup, but catch a
+                // new row array, numeric boxes or async task on every read.
                 ["MaterializeRows"] = new(
                     "MaterializeRows",
                     MaxMeanNanoseconds: 200_000,
-                    MaxAllocatedBytes: 120_000
+                    MaxAllocatedBytes: 16_384
+                ),
+                ["MaterializeRowsAsync"] = new(
+                    "MaterializeRowsAsync",
+                    MaxMeanNanoseconds: 250_000,
+                    MaxAllocatedBytes: 16_384
                 ),
                 ["AnalyzeRepresentativeCompilation"] = new(
                     "AnalyzeRepresentativeCompilation",

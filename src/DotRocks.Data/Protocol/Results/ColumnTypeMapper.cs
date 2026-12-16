@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Text;
 using DotRocks.Data.Protocol.Serialization;
 
@@ -102,7 +103,26 @@ internal static class ColumnTypeMapper
         }
     }
 
-    public static object ParseTextValue(ColumnDefinition column, ReadOnlySpan<byte> bytes)
+    // A previous value is supplied only for a private streaming row. Keep the first
+    // value boxed as usual (including single-row queries). From the second row on,
+    // reuse a typed cell so numeric getters need no new box per value.
+    private static object StoreNumber<T>(T value, object? previous)
+        where T : struct
+    {
+        if (previous is null)
+        {
+            return value;
+        }
+        var cell = previous as StrongBox<T> ?? new StrongBox<T>();
+        cell.Value = value;
+        return cell;
+    }
+
+    public static object ParseTextValue(
+        ColumnDefinition column,
+        ReadOnlySpan<byte> bytes,
+        object? previous = null
+    )
     {
         ColumnType columnType = ToColumnType(column.ColumnType);
 
@@ -173,21 +193,22 @@ internal static class ColumnTypeMapper
                     NumberStyles.Integer,
                     CultureInfo.InvariantCulture
                 ),
-                ColumnType.Long or ColumnType.Int24 or ColumnType.Year => int.Parse(
-                    bytes,
-                    NumberStyles.Integer,
-                    CultureInfo.InvariantCulture
+                ColumnType.Long or ColumnType.Int24 or ColumnType.Year => StoreNumber(
+                    int.Parse(bytes, NumberStyles.Integer, CultureInfo.InvariantCulture),
+                    previous
                 ),
-                ColumnType.LongLong => long.Parse(
-                    bytes,
-                    NumberStyles.Integer,
-                    CultureInfo.InvariantCulture
+                ColumnType.LongLong => StoreNumber(
+                    long.Parse(bytes, NumberStyles.Integer, CultureInfo.InvariantCulture),
+                    previous
                 ),
                 ColumnType.Decimal or ColumnType.NewDecimal when FitsInSystemDecimal(column) =>
-                    decimal.Parse(
-                        bytes,
-                        NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
-                        CultureInfo.InvariantCulture
+                    StoreNumber(
+                        decimal.Parse(
+                            bytes,
+                            NumberStyles.AllowLeadingSign | NumberStyles.AllowDecimalPoint,
+                            CultureInfo.InvariantCulture
+                        ),
+                        previous
                     ),
                 ColumnType.Decimal or ColumnType.NewDecimal => DotRocksDecimal.Parse(
                     Encoding.UTF8.GetString(bytes)

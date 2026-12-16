@@ -16,6 +16,15 @@ internal sealed partial class PacketReader
 
     public const int DefaultMaxLogicalPayloadLength = 64 * 1024 * 1024;
 
+    // A physical connection lends its window to one command at a time. Only the row
+    // loop reads ahead. Handshake, metadata and sequential field reads stay exact.
+    internal Lazy<byte[]>? RowBuffer { get; init; }
+    private ReadOnlyMemory<byte> _pending;
+    internal bool HasBufferedBytes => !_pending.IsEmpty;
+
+    // A scalar result is one row and one EOF. Avoid allocating the window for these.
+    private int _packetsBeforeReadAhead = 2;
+
     private readonly Stream _stream;
     private readonly byte[] _headerBuffer = new byte[MySqlPacket.HeaderLength];
     private readonly int _maxPayloadPerPacket;
@@ -59,6 +68,12 @@ internal sealed partial class PacketReader
         CancellationToken cancellationToken = default
     )
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (GetRowWindow() is { } window)
+        {
+            int read = await _stream.ReadAsync(window, cancellationToken).ConfigureAwait(false);
+            _pending = window.AsMemory(0, read);
+        }
         PacketHeader header = await ReadCheckedHeaderAsync(cancellationToken).ConfigureAwait(false);
         if (header.PayloadLength >= _maxPayloadPerPacket)
         {
@@ -92,6 +107,11 @@ internal sealed partial class PacketReader
     /// </summary>
     public PooledPayload ReadPayloadPooled()
     {
+        if (GetRowWindow() is { } window)
+        {
+            int read = _stream.Read(window);
+            _pending = window.AsMemory(0, read);
+        }
         PacketHeader header = ReadCheckedHeader();
         if (header.PayloadLength >= _maxPayloadPerPacket)
         {
@@ -122,6 +142,8 @@ internal sealed partial class PacketReader
     public ValueTask<byte[]> ReadPayloadAsync(CancellationToken cancellationToken = default) =>
         ReadPayloadAsync(DefaultMaxLogicalPayloadLength, cancellationToken);
 
+    // The first response usually suspends the entire read chain. Each ValueTask is
+    // awaited once, so the runtime can reuse its state machine across commands.
     public async ValueTask<byte[]> ReadPayloadAsync(
         int maximumLength,
         CancellationToken cancellationToken = default
@@ -255,20 +277,13 @@ internal sealed partial class PacketReader
     )
     {
         PacketHeader header = await ReadHeaderAsync(cancellationToken).ConfigureAwait(false);
-        if (header.SequenceId != SequenceId)
-        {
-            throw new MalformedPacketException(
-                $"Out-of-order packet: expected sequence id {SequenceId} but received {header.SequenceId}."
-            );
-        }
-
-        SequenceId = unchecked((byte)(SequenceId + 1));
-        return header;
+        return CheckSequence(header);
     }
 
-    private PacketHeader ReadCheckedHeader()
+    private PacketHeader ReadCheckedHeader() => CheckSequence(ReadHeader());
+
+    private PacketHeader CheckSequence(PacketHeader header)
     {
-        PacketHeader header = ReadHeader();
         if (header.SequenceId != SequenceId)
         {
             throw new MalformedPacketException(
@@ -300,10 +315,66 @@ internal sealed partial class PacketReader
         return PacketHeader.Parse(_headerBuffer);
     }
 
+    // Decode complete rows directly out of the window before another read can refill it.
+    // Split headers, split payloads and continuation packets use the regular framing path.
+    internal bool TryReadBufferedRow(out ReadOnlySpan<byte> payload)
+    {
+        payload = default;
+        if (_pending.Length < MySqlPacket.HeaderLength)
+        {
+            return false;
+        }
+        PacketHeader header = PacketHeader.Parse(_pending.Span);
+        int length = header.PayloadLength;
+        if (length >= _maxPayloadPerPacket || length > _pending.Length - MySqlPacket.HeaderLength)
+        {
+            return false;
+        }
+
+        CheckSequence(header);
+        if (length > _maxLogicalPayloadLength)
+        {
+            throw LogicalPayloadTooLarge();
+        }
+        payload = _pending.Span.Slice(MySqlPacket.HeaderLength, length);
+        _pending = _pending[(MySqlPacket.HeaderLength + length)..];
+        return true;
+    }
+
+    private byte[]? GetRowWindow()
+    {
+        if (RowBuffer is null || !_pending.IsEmpty)
+        {
+            return null;
+        }
+        if (_packetsBeforeReadAhead > 0 && !RowBuffer.IsValueCreated)
+        {
+            _packetsBeforeReadAhead--;
+            return null;
+        }
+        return RowBuffer.Value;
+    }
+
+    private int CopyPending(Span<byte> destination)
+    {
+        int count = Math.Min(destination.Length, _pending.Length);
+        _pending.Span[..count].CopyTo(destination);
+        _pending = _pending[count..];
+        return count;
+    }
+
     private async ValueTask ReadExactAsync(Memory<byte> buffer, CancellationToken cancellationToken)
     {
         try
         {
+            if (!_pending.IsEmpty)
+            {
+                buffer = buffer[CopyPending(buffer.Span)..];
+                if (buffer.IsEmpty)
+                {
+                    return;
+                }
+            }
             await _stream.ReadExactlyAsync(buffer, cancellationToken).ConfigureAwait(false);
         }
         catch (EndOfStreamException ex)
@@ -319,6 +390,14 @@ internal sealed partial class PacketReader
     {
         try
         {
+            if (!_pending.IsEmpty)
+            {
+                buffer = buffer[CopyPending(buffer)..];
+                if (buffer.IsEmpty)
+                {
+                    return;
+                }
+            }
             _stream.ReadExactly(buffer);
         }
         catch (EndOfStreamException ex)

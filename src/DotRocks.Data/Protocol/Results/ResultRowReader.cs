@@ -1,4 +1,5 @@
 using DotRocks.Data.Protocol.Framing;
+using DotRocks.Data.Protocol.Serialization;
 
 namespace DotRocks.Data.Protocol.Results;
 
@@ -13,11 +14,17 @@ internal sealed class ResultRowReader
 {
     private readonly PacketReader _reader;
     private readonly uint? _connectionId;
-    private bool _isConsumed;
     private readonly bool _binary;
+    private bool _isConsumed;
+    private bool _reuseTextRow;
+    private object?[]? _textRow;
     private PacketReader.PayloadCursor? _cursor;
     private SequentialRow? _wideRow;
     public SequentialRow? CurrentSequentialRow { get; private set; }
+
+    // Only the forward-only public reader opts in. Buffered results and direct protocol
+    // consumers own each returned row independently.
+    internal void EnableRowReuse() => _reuseTextRow = !_binary;
 
     public void EnableSequentialAccess() => _cursor = new PacketReader.PayloadCursor(_reader);
 
@@ -69,6 +76,12 @@ internal sealed class ResultRowReader
                 .ConfigureAwait(false);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
+        if (_reader.TryReadBufferedRow(out var buffered))
+        {
+            return DecodeRowPayload(buffered);
+        }
+
         using PooledPayload rowPayload = await _reader
             .ReadPayloadPooledAsync(cancellationToken)
             .ConfigureAwait(false);
@@ -88,6 +101,11 @@ internal sealed class ResultRowReader
             return read.IsCompletedSuccessfully
                 ? read.Result
                 : read.AsTask().GetAwaiter().GetResult();
+        }
+
+        if (_reader.TryReadBufferedRow(out var buffered))
+        {
+            return DecodeRowPayload(buffered);
         }
 
         using PooledPayload rowPayload = _reader.ReadPayloadPooled();
@@ -114,6 +132,7 @@ internal sealed class ResultRowReader
         {
             return DecodeValues(cursor.Bytes);
         }
+        _textRow = null;
         _wideRow ??= new SequentialRow(cursor, Columns, _binary);
         await _wideRow.BeginAsync(asynchronous, token).ConfigureAwait(false);
         CurrentSequentialRow = _wideRow;
@@ -149,7 +168,7 @@ internal sealed class ResultRowReader
             // before releasing the connection.
             DotRocksException error = ResultPacket.ReadError(cursor.Bytes, _connectionId);
             await cursor.DrainAsync(asynchronous, token).ConfigureAwait(false);
-            _isConsumed = true;
+            FinishRows();
             throw error;
         }
         CheckTerminator(cursor.Bytes);
@@ -199,24 +218,43 @@ internal sealed class ResultRowReader
         return _isConsumed ? null : DecodeValues(rowPayload);
     }
 
-    private object?[] DecodeValues(ReadOnlySpan<byte> payload) =>
-        _binary
-            ? BinaryResultRowDecoder.Decode(payload, Columns)
-            : TextResultParser.ReadTextRow(payload, Columns);
+    private object?[] DecodeValues(ReadOnlySpan<byte> payload)
+    {
+        if (_binary)
+        {
+            return BinaryResultRowDecoder.Decode(payload, Columns);
+        }
+        if (_reuseTextRow)
+        {
+            _textRow ??= new object?[Columns.Count];
+        }
+        return TextResultParser.ReadTextRow(payload, Columns, _textRow);
+    }
 
     // Only EOF terminates rows. A leading 0x00 can be an empty string or a binary row.
     private void CheckTerminator(ReadOnlySpan<byte> rowPayload)
     {
         if (ResultPacket.IsError(rowPayload))
         {
-            _isConsumed = true;
+            FinishRows();
             throw ResultPacket.ReadError(rowPayload, _connectionId);
         }
 
         if (ResultPacket.IsEndOfResultSet(rowPayload))
         {
-            _isConsumed = true;
             ResultPacket.EnsureSingleResultTerminator(rowPayload);
+            FinishRows();
         }
+    }
+
+    private void FinishRows()
+    {
+        // Do not hide unsolicited data from the pool's socket-liveness check.
+        if (_reader.HasBufferedBytes)
+        {
+            throw new MalformedPacketException("Unexpected bytes after the result terminator.");
+        }
+        _textRow = null;
+        _isConsumed = true;
     }
 }

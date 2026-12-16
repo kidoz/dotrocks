@@ -20,6 +20,7 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
 
     private readonly TcpClient _client;
     private readonly Stream _stream;
+    private readonly Lazy<byte[]> _rowBuffer = new(static () => new byte[16 * 1024]);
     private readonly long _createdTimestamp;
     private readonly TimeSpan _maxLifetime;
 
@@ -417,7 +418,7 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
             writer.ResetSequence();
             await writer.WritePayloadAsync(payload, cancellationToken).ConfigureAwait(false);
 
-            var reader = new PacketReader(_stream);
+            var reader = new PacketReader(_stream) { RowBuffer = _rowBuffer };
             // A command payload of 16 MiB or more spans several request packets, so the response
             // continues from the writer's next sequence id, not a fixed 1.
             reader.ResetSequence(writer.SequenceId);
@@ -456,7 +457,7 @@ internal sealed class DotRocksPhysicalConnection : IDisposable
             writer.ResetSequence();
             writer.WritePayload(payload);
 
-            var reader = new PacketReader(_stream);
+            var reader = new PacketReader(_stream) { RowBuffer = _rowBuffer };
             reader.ResetSequence(writer.SequenceId);
             byte[] firstPayload = reader.ReadPayload(PacketReader.MaxMetadataPayloadLength);
             return parseResponse(firstPayload, reader, ConnectionId);
