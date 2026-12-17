@@ -3,7 +3,7 @@
 ## Supported versions
 
 Security fixes target the latest released version and `main`. The current latest tagged
-release is 1.8.3.
+release is 1.9.0.
 
 ## Reporting a vulnerability
 
