@@ -1716,8 +1716,10 @@ public sealed class DotRocksUsageAnalyzerTests
             "AnalyzerConsumer",
             "DotRocks.Analyzers.Consumer.csproj"
         );
+        // Use the analyzer built with the solution. Rebuilding the project reference here
+        // would overwrite the release DLL with the default assembly version before packing.
         return RunDotnetAsync(
-            $"build \"{projectPath}\" --configuration {configuration} --framework net{Environment.Version.Major}.0 /p:AnalyzerFixtureMode={mode}"
+            $"build \"{projectPath}\" --configuration {configuration} --framework net{Environment.Version.Major}.0 --no-dependencies /p:AnalyzerFixtureMode={mode}"
         );
     }
 

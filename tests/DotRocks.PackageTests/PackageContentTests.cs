@@ -2,6 +2,8 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO.Compression;
 using System.Reflection;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Xml.Linq;
 using Xunit;
 
@@ -75,6 +77,8 @@ public sealed class PackageContentTests
             );
         }
 
+        Version? analyzerVersion = null;
+        Version? referencedAnalyzerVersion = null;
         foreach (string packageId in AnalyzerPackageIds)
         {
             string packagePath = SingleRegularPackage(packageDirectory, packageId);
@@ -85,7 +89,10 @@ public sealed class PackageContentTests
 
             Assert.Contains("README.md", entries);
             Assert.Contains("THIRD-PARTY-NOTICES.md", entries);
-            Assert.Contains("analyzers/dotnet/cs/" + packageId + ".dll", entries);
+            ZipArchiveEntry assembly = Assert.Single(
+                archive.Entries,
+                entry => entry.FullName == $"analyzers/dotnet/cs/{packageId}.dll"
+            );
             await AssertPackageReadmeAsync(archive).ConfigureAwait(true);
             AssertAnalyzerPackageLayout(packageId, entries);
             Assert.DoesNotContain(
@@ -102,13 +109,37 @@ public sealed class PackageContentTests
                     expectDependencies: packageId == "DotRocks.Analyzers.CodeFixes"
                 )
                 .ConfigureAwait(true);
+            using Stream stream = await assembly
+                .OpenAsync(TestContext.Current.CancellationToken)
+                .ConfigureAwait(true);
+            using var image = new MemoryStream();
+            await stream
+                .CopyToAsync(image, TestContext.Current.CancellationToken)
+                .ConfigureAwait(true);
+            image.Position = 0;
+            using var pe = new PEReader(image);
+            MetadataReader metadata = pe.GetMetadataReader();
             if (packageId == "DotRocks.Analyzers.CodeFixes")
             {
                 await AssertCodeFixesDependOnlyOnAnalyzersAsync(archive).ConfigureAwait(true);
+                referencedAnalyzerVersion = Assert
+                    .Single(
+                        metadata.AssemblyReferences.Select(metadata.GetAssemblyReference),
+                        reference => metadata.GetString(reference.Name) == "DotRocks.Analyzers"
+                    )
+                    .Version;
+            }
+            else
+            {
+                analyzerVersion = metadata.GetAssemblyDefinition().Version;
             }
 
             Assert.Empty(Directory.GetFiles(packageDirectory, packageId + ".*.snupkg"));
         }
+
+        // Matching NuGet versions alone cannot detect an analyzer rebuilt after CodeFixes.
+        Assert.NotNull(referencedAnalyzerVersion);
+        Assert.Equal(referencedAnalyzerVersion, analyzerVersion);
     }
 
     [Fact]
