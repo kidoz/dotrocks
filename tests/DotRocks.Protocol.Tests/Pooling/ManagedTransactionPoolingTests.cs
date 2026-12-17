@@ -377,6 +377,7 @@ public sealed class ManagedTransactionPoolingTests
     public async Task DisposingATransactionWithUnreadRows_RetiresTheConnection(bool asynchronous)
     {
         CancellationToken ct = TestContext.Current.CancellationToken;
+        var rowsSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var closed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         using var server = FakeStarRocksServer.Start(async stream =>
         {
@@ -388,6 +389,7 @@ public sealed class ManagedTransactionPoolingTests
             _ = await FakeStarRocksServer
                 .ReadCommandAndReplyResultSetAsync(stream, "1", "2", "3")
                 .ConfigureAwait(true);
+            rowsSent.TrySetResult();
             // No ROLLBACK WORK follows: the client closes the socket with rows still unread.
             try
             {
@@ -417,6 +419,10 @@ public sealed class ManagedTransactionPoolingTests
             await using (reader.ConfigureAwait(true))
             {
                 Assert.True(await reader.ReadAsync(ct).ConfigureAwait(true));
+
+                // Let the server finish writing so a reset cannot interrupt the remaining
+                // writes before the handler reaches its socket-close check.
+                await rowsSent.Task.WaitAsync(TimeSpan.FromSeconds(5), ct).ConfigureAwait(true);
 
                 // Dispose must not throw while the reader still owns the wire.
                 if (asynchronous)
