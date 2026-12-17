@@ -19,28 +19,48 @@ internal static class ArrowValueConverter
             && IsNull(dictionary.Dictionary, GetDictionaryIndex(dictionary, index))
         );
 
-    public static object GetValue(IArrowArray array, int index)
+    public static object GetValue(IArrowArray array, int index) =>
+        GetFieldValue<object>(array, index);
+
+    public static T GetFieldValue<T>(IArrowArray array, int index)
     {
         if (array.IsNull(index))
         {
-            return DBNull.Value;
+            return ConvertValue<T>(DBNull.Value);
         }
 
+        // Match logical Arrow arrays, since dates and timestamps also use integer buffers.
         return array switch
         {
+            BooleanArray value => FromPrimitive(value.GetValue(index)!.Value),
+            Int8Array value => FromPrimitive(value.GetValue(index)!.Value),
+            UInt8Array value => FromPrimitive(value.GetValue(index)!.Value),
+            Int16Array value => FromPrimitive(value.GetValue(index)!.Value),
+            UInt16Array value => FromPrimitive(value.GetValue(index)!.Value),
+            Int32Array value => FromPrimitive(value.GetValue(index)!.Value),
+            UInt32Array value => FromPrimitive(value.GetValue(index)!.Value),
+            Int64Array value => FromPrimitive(value.GetValue(index)!.Value),
+            UInt64Array value => FromPrimitive(value.GetValue(index)!.Value),
+            HalfFloatArray value => FromPrimitive(value.GetValue(index)!.Value),
+            FloatArray value => FromPrimitive(value.GetValue(index)!.Value),
+            DoubleArray value => FromPrimitive(value.GetValue(index)!.Value),
+            DictionaryArray value => GetFieldValue<T>(
+                value.Dictionary,
+                GetDictionaryIndex(value, index)
+            ),
+            _ => ConvertValue<T>(GetOtherValue(array, index)),
+        };
+
+        // For matching value types the JIT removes the object round trip.
+        static T FromPrimitive<TValue>(TValue value)
+            where TValue : struct =>
+            typeof(T) == typeof(TValue) ? (T)(object)value : ConvertValue<T>(value);
+    }
+
+    private static object GetOtherValue(IArrowArray array, int index) =>
+        array switch
+        {
             NullArray => DBNull.Value,
-            BooleanArray value => value.GetValue(index)!.Value,
-            Int8Array value => value.GetValue(index)!.Value,
-            UInt8Array value => value.GetValue(index)!.Value,
-            Int16Array value => value.GetValue(index)!.Value,
-            UInt16Array value => value.GetValue(index)!.Value,
-            Int32Array value => value.GetValue(index)!.Value,
-            UInt32Array value => value.GetValue(index)!.Value,
-            Int64Array value => value.GetValue(index)!.Value,
-            UInt64Array value => value.GetValue(index)!.Value,
-            HalfFloatArray value => value.GetValue(index)!.Value,
-            FloatArray value => value.GetValue(index)!.Value,
-            DoubleArray value => value.GetValue(index)!.Value,
             StringArray value => value.GetString(index),
             LargeStringArray value => value.GetString(index),
             StringViewArray value => value.GetString(index),
@@ -72,11 +92,41 @@ internal static class ArrowValueConverter
             ),
             FixedSizeListArray value => GetFixedSizeList(value, index),
             StructArray value => GetStruct(value, index),
-            DictionaryArray value => GetValue(value.Dictionary, GetDictionaryIndex(value, index)),
             _ => throw new NotSupportedException(
                 $"Arrow type '{array.Data.DataType.Name}' is not supported by the ADO.NET reader."
             ),
         };
+
+    private static T ConvertValue<T>(object value)
+    {
+        if (value is T typed)
+        {
+            return typed;
+        }
+
+        if (value is DBNull)
+        {
+            throw new InvalidCastException("A database null cannot be converted to a CLR value.");
+        }
+
+        if (typeof(T) == typeof(Guid) && value is byte[] bytes)
+        {
+            return (T)(object)new Guid(bytes);
+        }
+
+        // StarRocks decimals wider than System.Decimal materialize as DotRocksDecimal, which is not
+        // convertible through IConvertible.
+        if (typeof(T) == typeof(decimal) && value is DotRocksDecimal wide)
+        {
+            return (T)(object)wide.ToDecimal();
+        }
+
+        if (typeof(T) == typeof(DotRocksDecimal) && value is decimal narrow)
+        {
+            return (T)(object)(DotRocksDecimal)narrow;
+        }
+
+        return (T)Convert.ChangeType(value, typeof(T), CultureInfo.InvariantCulture);
     }
 
     public static Type GetFieldType(IArrowType dataType) =>
@@ -203,11 +253,8 @@ internal static class ArrowValueConverter
         return result;
     }
 
-    private static int GetDictionaryIndex(DictionaryArray array, int index)
-    {
-        object physicalIndex = GetValue(array.Indices, index);
-        return Convert.ToInt32(physicalIndex, CultureInfo.InvariantCulture);
-    }
+    private static int GetDictionaryIndex(DictionaryArray array, int index) =>
+        GetFieldValue<int>(array.Indices, index);
 
     private static object? NormalizeNestedValue(object value) => value is DBNull ? null : value;
 }

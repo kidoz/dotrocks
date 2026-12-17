@@ -131,6 +131,12 @@ while (await reader.ReadAsync(cancellationToken))
 }
 ```
 
+For numeric scans, use the accessor that matches the column's CLR type. For example,
+`GetInt64` and `GetFieldValue<long>` read an Arrow `Int64` directly. Matching integer,
+floating-point and Boolean reads avoid boxing each value. `GetValue` returns an object,
+and requesting a different numeric type can require a conversion. Check `IsDBNull`
+before reading a nullable column with a typed accessor.
+
 The ADO.NET surface intentionally supports asynchronous execution only. `ExecuteReader`,
 `ExecuteScalar`, `ExecuteNonQuery`, synchronous transaction creation, and synchronous transaction
 completion throw `NotSupportedException`; use their async counterparts. `Open()` only changes the

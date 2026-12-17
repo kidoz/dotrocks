@@ -16,6 +16,125 @@ namespace DotRocks.FlightSql.Tests;
 public sealed class DotRocksFlightSqlDataReaderTests
 {
     [Fact]
+    public async Task TypedNumericReads_DoNotBoxMatchingValues()
+    {
+        var schema = new Schema(
+            [
+                new Field("id", Int64Type.Default, false),
+                new Field("count", Int32Type.Default, false),
+                new Field("weight", DoubleType.Default, false),
+                new Field("flags", UInt32Type.Default, false),
+            ],
+            null
+        );
+        using var ids = new Int64Array.Builder().Append(10_000_000_000L).Build();
+        using var counts = new Int32Array.Builder().Append(-123).Build();
+        using var weights = new DoubleArray.Builder().Append(1.25).Build();
+        using var flags = new UInt32Array.Builder().Append(uint.MaxValue).Build();
+        using var batch = new RecordBatch(schema, [ids, counts, weights, flags], 1);
+        var result = new DotRocksFlightSqlResult(schema, 1, -1, true, _ => SingleBatch(batch));
+        await using var reader = new DotRocksFlightSqlDataReader(result);
+        Assert.True(
+            await reader.ReadAsync(TestContext.Current.CancellationToken).ConfigureAwait(true)
+        );
+
+        double ReadFields() =>
+            reader.GetInt64(0)
+            + reader.GetInt32(1)
+            + reader.GetDouble(2)
+            + reader.GetFieldValue<uint>(3);
+
+        const double expected = 10_000_000_000L - 123 + 1.25 + uint.MaxValue;
+        Assert.Equal(expected, ReadFields());
+        const int iterations = 4096;
+        double total = 0;
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (int i = 0; i < iterations; i++)
+        {
+            total += ReadFields();
+        }
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
+        Assert.Equal(expected * iterations, total);
+        Assert.True(allocated < 4096, $"Typed numeric reads allocated {allocated} bytes.");
+    }
+
+    [Fact]
+    public async Task TypedNumericReads_PreserveConversionsNullsAndReaderPosition()
+    {
+        var schema = new Schema([new Field("id", Int64Type.Default, true)], null);
+        using var source = new Int64Array.Builder()
+            .Append(42)
+            .Append(long.MaxValue)
+            .AppendNull()
+            .Build();
+        using var ids = source.Slice(1, 2);
+        using var batch = new RecordBatch(schema, [ids], 2);
+        var result = new DotRocksFlightSqlResult(schema, 2, -1, true, _ => SingleBatch(batch));
+        await using var reader = new DotRocksFlightSqlDataReader(result);
+        var token = TestContext.Current.CancellationToken;
+
+        Assert.Throws<InvalidOperationException>(() => reader.GetInt64(0));
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        Assert.Equal(long.MaxValue, reader.GetInt64(0));
+        Assert.Equal(
+            long.MaxValue,
+            await reader.GetFieldValueAsync<long?>(0, token).ConfigureAwait(true)
+        );
+        Assert.Equal(
+            long.MaxValue,
+            await reader.GetFieldValueAsync<long>(0, token).ConfigureAwait(true)
+        );
+        Assert.Equal(long.MaxValue, Assert.IsType<long>(reader.GetValue(0)));
+        Assert.Equal((decimal)long.MaxValue, reader.GetDecimal(0));
+        Assert.Throws<OverflowException>(() => reader.GetInt32(0));
+
+        Assert.True(await reader.ReadAsync(token).ConfigureAwait(true));
+        Assert.True(await reader.IsDBNullAsync(0, token).ConfigureAwait(true));
+        Assert.Same(
+            DBNull.Value,
+            await reader.GetFieldValueAsync<object>(0, token).ConfigureAwait(true)
+        );
+        Assert.Throws<InvalidCastException>(() => reader.GetInt64(0));
+        Assert.Throws<InvalidCastException>(() => reader.GetFieldValue<long?>(0));
+        Assert.False(await reader.ReadAsync(token).ConfigureAwait(true));
+        Assert.Throws<InvalidOperationException>(() => reader.GetInt64(0));
+    }
+
+    [Fact]
+    public void GetFieldValue_DoesNotExposeDateAndTimestampStorageAsIntegers()
+    {
+        var day = new DateOnly(2026, 12, 17);
+        var instant = new DateTimeOffset(2026, 12, 17, 1, 2, 3, TimeSpan.Zero);
+        using var dates = new Date32Array.Builder().Append(day).Build();
+        using var timestamps = new TimestampArray.Builder().Append(instant).Build();
+
+        Assert.Equal(day, ArrowValueConverter.GetFieldValue<DateOnly>(dates, 0));
+        Assert.Equal(instant.DateTime, ArrowValueConverter.GetFieldValue<DateTime>(timestamps, 0));
+        Assert.Throws<InvalidCastException>(() => ArrowValueConverter.GetFieldValue<int>(dates, 0));
+        Assert.Throws<InvalidCastException>(() =>
+            ArrowValueConverter.GetFieldValue<long>(timestamps, 0)
+        );
+    }
+
+    [Fact]
+    public void GetFieldValue_ResolvesNumericDictionaryValuesAndNulls()
+    {
+        var type = new DictionaryType(Int32Type.Default, Int64Type.Default, false);
+        using var indices = new Int32Array.Builder().Append(1).Append(0).AppendNull().Build();
+        using var values = new Int64Array.Builder().AppendNull().Append(42).Build();
+        using var dictionary = new DictionaryArray(type, indices, values);
+
+        Assert.Equal(42L, ArrowValueConverter.GetFieldValue<long>(dictionary, 0));
+        Assert.Equal(42, ArrowValueConverter.GetFieldValue<int>(dictionary, 0));
+        Assert.Throws<InvalidCastException>(() =>
+            ArrowValueConverter.GetFieldValue<long>(dictionary, 1)
+        );
+        Assert.Throws<InvalidCastException>(() =>
+            ArrowValueConverter.GetFieldValue<long>(dictionary, 2)
+        );
+    }
+
+    [Fact]
     public async Task IsDBNullAsync_ResolvesNullDictionaryEntriesAndIndices()
     {
         var type = new DictionaryType(Int32Type.Default, StringType.Default, false);

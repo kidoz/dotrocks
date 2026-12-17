@@ -291,35 +291,8 @@ public sealed class DotRocksFlightSqlDataReader : DbDataReader
     /// <inheritdoc />
     public override T GetFieldValue<T>(int ordinal)
     {
-        object value = GetValue(ordinal);
-        if (value is T typed)
-        {
-            return typed;
-        }
-
-        if (value is DBNull)
-        {
-            throw new InvalidCastException("A database null cannot be converted to a CLR value.");
-        }
-
-        if (typeof(T) == typeof(Guid) && value is byte[] bytes)
-        {
-            return (T)(object)new Guid(bytes);
-        }
-
-        // StarRocks decimals wider than System.Decimal materialize as DotRocksDecimal, which is not
-        // convertible through IConvertible.
-        if (typeof(T) == typeof(decimal) && value is DotRocksDecimal wide)
-        {
-            return (T)(object)wide.ToDecimal();
-        }
-
-        if (typeof(T) == typeof(DotRocksDecimal) && value is decimal narrow)
-        {
-            return (T)(object)(DotRocksDecimal)narrow;
-        }
-
-        return (T)Convert.ChangeType(value, typeof(T), CultureInfo.InvariantCulture);
+        EnsureCurrentRow();
+        return ArrowValueConverter.GetFieldValue<T>(_currentBatch!.Column(ordinal), _rowIndex);
     }
 
     /// <inheritdoc />
