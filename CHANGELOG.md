@@ -7,6 +7,8 @@ package version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
+## [1.9.0] - 2026-12-17
+
 ### Added
 - Stream wide binary and text fields incrementally with `CommandBehavior.SequentialAccess`
   on native SQL commands. Read columns and offsets in increasing order. Whole-value accessors
