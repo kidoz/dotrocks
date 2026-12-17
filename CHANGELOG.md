@@ -2,9 +2,8 @@
 
 All notable changes to DotRocks are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
-project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The package
-version is derived from the release tag at publish time.
+The format is based on Keep a Changelog, and this project adheres to Semantic Versioning. The
+package version is derived from the release tag at publish time.
 
 ## [Unreleased]
 
@@ -894,32 +893,3 @@ version is derived from the release tag at publish time.
 - Connection-string and credential redaction across exceptions and diagnostics.
 - Stream Load refuses to forward credentials over a downgraded (HTTPS→HTTP) redirect.
 - NuGet vulnerability auditing and CodeQL analysis in CI.
-
-[Unreleased]: https://github.com/kidoz/dotrocks/compare/v1.8.3...HEAD
-[1.8.3]: https://github.com/kidoz/dotrocks/compare/v1.8.2...v1.8.3
-[1.8.2]: https://github.com/kidoz/dotrocks/compare/v1.8.1...v1.8.2
-[1.8.1]: https://github.com/kidoz/dotrocks/compare/v1.8.0...v1.8.1
-[1.8.0]: https://github.com/kidoz/dotrocks/compare/v1.7.0...v1.8.0
-[1.7.0]: https://github.com/kidoz/dotrocks/compare/v1.6.2...v1.7.0
-[1.6.2]: https://github.com/kidoz/dotrocks/compare/v1.6.1...v1.6.2
-[1.6.1]: https://github.com/kidoz/dotrocks/compare/v1.6.0...v1.6.1
-[1.6.0]: https://github.com/kidoz/dotrocks/compare/v1.5.5...v1.6.0
-[1.5.5]: https://github.com/kidoz/dotrocks/compare/v1.5.4...v1.5.5
-[1.5.4]: https://github.com/kidoz/dotrocks/compare/v1.5.3...v1.5.4
-[1.5.3]: https://github.com/kidoz/dotrocks/compare/v1.5.2...v1.5.3
-[1.5.2]: https://github.com/kidoz/dotrocks/compare/v1.5.1...v1.5.2
-[1.5.1]: https://github.com/kidoz/dotrocks/compare/v1.5.0...v1.5.1
-[1.5.0]: https://github.com/kidoz/dotrocks/compare/v1.4.2...v1.5.0
-[1.4.2]: https://github.com/kidoz/dotrocks/compare/v1.4.1...v1.4.2
-[1.4.1]: https://github.com/kidoz/dotrocks/compare/v1.4.0...v1.4.1
-[1.4.0]: https://github.com/kidoz/dotrocks/compare/v1.3.5...v1.4.0
-[1.3.5]: https://github.com/kidoz/dotrocks/compare/v1.3.4...v1.3.5
-[1.3.4]: https://github.com/kidoz/dotrocks/compare/v1.3.3...v1.3.4
-[1.3.3]: https://github.com/kidoz/dotrocks/compare/v1.3.2...v1.3.3
-[1.3.2]: https://github.com/kidoz/dotrocks/compare/v1.3.1...v1.3.2
-[1.3.1]: https://github.com/kidoz/dotrocks/compare/v1.3.0...v1.3.1
-[1.3.0]: https://github.com/kidoz/dotrocks/compare/v1.2.0...v1.3.0
-[1.2.0]: https://github.com/kidoz/dotrocks/compare/v1.1.0...v1.2.0
-[1.1.0]: https://github.com/kidoz/dotrocks/compare/v1.0.1...v1.1.0
-[1.0.1]: https://github.com/kidoz/dotrocks/compare/v1.0.0...v1.0.1
-[1.0.0]: https://github.com/kidoz/dotrocks/releases/tag/v1.0.0
