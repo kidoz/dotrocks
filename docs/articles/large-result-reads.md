@@ -60,6 +60,11 @@ field stream before advancing. The reader skips unread bytes when you move to th
 column or row. Going backwards on a streamed row throws `InvalidOperationException`.
 Rows that fit in the buffer may be decoded immediately. Use the default mode for random access.
 
+If you never use a wide column, leave it out of the `SELECT` list. Skipping a streamed
+field saves decoding and allocations, but the server still sends the bytes and the reader
+must drain them. For example, a list view that shows only IDs can request `SELECT id`
+and fetch the text separately when someone opens a record.
+
 `GetValue`, `GetString`, `GetFieldValue<T>` and requesting the character count with a null
 `GetChars` buffer materialize the value. Read into a non-null buffer for bounded memory.
 A null `GetBytes` buffer can report binary length directly. The logical packet size limit still
@@ -129,6 +134,20 @@ resulting files is the caller's job — this is an extraction pipeline, not a `D
 acceleration.
 
 ## Performance notes
+
+To measure the cost of a wide column, run the following against a local StarRocks instance
+from the repository root.
+
+```bash
+just bench-server '*WideTextStreamingBenchmarks*'
+```
+
+The benchmark runs on an open connection. `SkipText` and `ReadText` request the same
+64 rows with 64 KiB of ASCII text each. `SkipText` checks the IDs and drains the text.
+`ReadText` also decodes and verifies every character. `SelectIdsOnly` asks the server
+for the same IDs without generating or transferring the 4 MiB of text. The difference
+includes server execution time. For a separate in-memory measurement of the driver,
+run `just bench '*StreamTextFieldAsync*'`.
 
 - Each row costs roughly 425 bytes of allocation for a narrow three-column row: the decoded
   value array, one box per primitive, and copies of strings and byte arrays. The row's wire
