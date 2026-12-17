@@ -255,6 +255,37 @@ enables FE and BE Flight endpoints and runs Flight reads, EF Core queries, and e
 MySQL writes against StarRocks 3.5.21 and 4.1.4. Comparative server-backed benchmarks cover MySQL
 rows, Flight rows, and direct Arrow batches.
 
+## Compare transport throughput
+
+Run the following from the repository root with the local StarRocks fixture running.
+The benchmark uses .NET 10 and the same generated, ordered SQL results for all three
+paths. It creates no tables.
+
+```bash
+DOTROCKS_BENCH_FLIGHT_ALLOWED_ENDPOINTS=grpc://127.0.0.1:9419 \
+  just bench-server '*FlightSqlTransportBenchmarks*'
+```
+
+For another deployment, set `DOTROCKS_BENCH_CONNECTION_STRING` for native SQL and
+`DOTROCKS_BENCH_FLIGHT_ENDPOINT`, `DOTROCKS_BENCH_USER` and `DOTROCKS_BENCH_PASSWORD`
+for Flight. Allow only the specific trusted endpoints your server advertises.
+
+Compare methods within the same workload. `MySqlProtocolRows` and `FlightSqlRows`
+read typed values through ADO.NET. `FlightSqlRecordBatches` accesses Arrow arrays
+directly. Each method reads and checks every value, including the complete text.
+
+| Workload | Result |
+|---|---|
+| `Numeric10K`, `Numeric100K`, `Numeric1M` | 10,000, 100,000 or 1,000,000 rows of four `BIGINT` columns |
+| `Text10K`, `Text100K` | 10,000 or 100,000 IDs with 16 ASCII characters each |
+| `WideText4MiB` | 64 IDs with 65,536 ASCII characters each |
+
+The timed operation includes server execution, transfer, decoding and validation on
+open connections. Divide the row count by the mean duration in seconds to estimate
+rows per second. Compare managed allocations separately. The wide case materializes
+strings. To measure chunked reads, use the
+[sequential text benchmark](large-result-reads.md#performance-notes).
+
 ## Authentication expiry and error details
 
 If query discovery or an update returns `Unauthenticated`, a shared stateless source invalidates

@@ -1,7 +1,5 @@
 using System.Data.Common;
 using System.Diagnostics.CodeAnalysis;
-using System.Globalization;
-using System.Text;
 using Apache.Arrow;
 using BenchmarkDotNet.Attributes;
 using DotRocks.Data;
@@ -27,11 +25,11 @@ namespace DotRocks.Benchmarks;
 )]
 public class FlightSqlTransportBenchmarks
 {
-    private const int RowCount = 10_000;
-    private const int InsertChunk = 2_000;
-    private const string RowQuery =
-        $"SELECT id, value FROM `{BenchmarkServer.Database}`.`flight_rows`";
-    private string _connectionString = string.Empty;
+    /// <summary>The result shape and number of rows requested from both transports.</summary>
+    [ParamsAllValues]
+    public FlightScan Workload { get; set; }
+
+    private FlightScanData _scan = null!;
     private DotRocksFlightSqlDataSource _flightDataSource = null!;
     private DotRocksFlightSqlDbConnection _flightConnection = null!;
     private DotRocksConnection _mysqlConnection = null!;
@@ -39,30 +37,7 @@ public class FlightSqlTransportBenchmarks
     [GlobalSetup]
     public void Setup()
     {
-        _connectionString = BenchmarkServer.EnsureDatabase();
-        BenchmarkServer.Execute(_connectionString, "DROP TABLE IF EXISTS flight_rows");
-        BenchmarkServer.Execute(
-            _connectionString,
-            "CREATE TABLE flight_rows (`id` BIGINT NOT NULL, `value` VARCHAR(64) NOT NULL) "
-                + "DUPLICATE KEY (`id`) DISTRIBUTED BY HASH (`id`) BUCKETS 1 "
-                + "PROPERTIES (\"replication_num\" = \"1\")"
-        );
-        for (int start = 0; start < RowCount; start += InsertChunk)
-        {
-            int end = Math.Min(start + InsertChunk, RowCount);
-            var insert = new StringBuilder("INSERT INTO flight_rows VALUES ");
-            for (int id = start; id < end; id++)
-            {
-                if (id > start)
-                {
-                    insert.Append(',');
-                }
-
-                insert.Append(CultureInfo.InvariantCulture, $"({id}, 'row-{id}')");
-            }
-
-            BenchmarkServer.Execute(_connectionString, insert.ToString());
-        }
+        _scan = new FlightScanData(Workload);
 
         string endpoint =
             Environment.GetEnvironmentVariable("DOTROCKS_BENCH_FLIGHT_ENDPOINT")
@@ -90,68 +65,88 @@ public class FlightSqlTransportBenchmarks
         _flightDataSource = new DotRocksFlightSqlDataSource(flightOptions);
         _flightConnection = _flightDataSource.CreateConnection();
         _flightConnection.Open();
-        _mysqlConnection = new DotRocksConnection(_connectionString);
+        _mysqlConnection = new DotRocksConnection(BenchmarkServer.BaseConnectionString);
         _mysqlConnection.Open();
     }
 
+    /// <summary>Reads typed values from the native SQL protocol.</summary>
     [Benchmark(Baseline = true)]
-    public async Task<long> MySqlProtocolRows()
-    {
-        await using DbCommand command = _mysqlConnection.CreateCommand();
-        command.CommandText = "SELECT id, value FROM flight_rows";
-        await using DbDataReader reader = await command.ExecuteReaderAsync();
+    public Task<int> MySqlProtocolRows() => ReadRowsAsync(_mysqlConnection);
 
-        long checksum = 0;
+    /// <summary>Reads the same typed values through the Flight SQL ADO.NET adapter.</summary>
+    [Benchmark]
+    public Task<int> FlightSqlRows() => ReadRowsAsync(_flightConnection);
+
+    [SuppressMessage(
+        "Security",
+        "CA2100:Review SQL queries for security vulnerabilities",
+        Justification = "The query is built solely from fixed benchmark cases."
+    )]
+    private async Task<int> ReadRowsAsync(DbConnection connection)
+    {
+        await using var command = connection.CreateCommand();
+        command.CommandText = _scan.Query;
+        await using var reader = await command.ExecuteReaderAsync();
+        int rows = 0;
         while (await reader.ReadAsync())
         {
-            checksum += reader.GetInt64(0);
-            _ = reader.GetString(1);
+            long id = reader.GetInt64(0);
+            if (_scan.IsNumeric)
+            {
+                FlightScanData.CheckNumbers(
+                    ++rows,
+                    id,
+                    reader.GetInt64(1),
+                    reader.GetInt64(2),
+                    reader.GetInt64(3)
+                );
+            }
+            else
+            {
+                _scan.CheckText(++rows, id, reader.GetString(1));
+            }
         }
-
-        return checksum;
+        return _scan.CheckCount(rows);
     }
 
+    /// <summary>Reads every projected value directly from Arrow arrays.</summary>
     [Benchmark]
-    public async Task<long> FlightSqlRows()
+    public async Task<int> FlightSqlRecordBatches()
     {
-        await using DotRocksFlightSqlCommand command = _flightConnection.CreateCommand();
-        command.CommandText = RowQuery;
-        await using DbDataReader reader = await command.ExecuteReaderAsync();
-
-        long checksum = 0;
-        while (await reader.ReadAsync())
-        {
-            checksum += reader.GetInt64(0);
-            _ = reader.GetString(1);
-        }
-
-        return checksum;
-    }
-
-    /// <summary>
-    /// Consumes the same columns as the row benchmarks, so the difference measures only row
-    /// materialization rather than a smaller projection.
-    /// </summary>
-    [Benchmark]
-    public async Task<long> FlightSqlRecordBatches()
-    {
-        DotRocksFlightSqlResult result = await _flightDataSource.ExecuteQueryAsync(RowQuery);
-        long checksum = 0;
+        DotRocksFlightSqlResult result = await _flightDataSource.ExecuteQueryAsync(_scan.Query);
+        int rows = 0;
         await foreach (RecordBatch batch in result.ReadRecordBatchesAsync())
         {
             using (batch)
             {
                 var ids = (Int64Array)batch.Column(0);
-                var values = (StringArray)batch.Column(1);
-                for (int index = 0; index < ids.Length; index++)
+                if (_scan.IsNumeric)
                 {
-                    checksum += ids.GetValue(index)!.Value;
-                    _ = values.GetString(index);
+                    var doubled = (Int64Array)batch.Column(1);
+                    var negatives = (Int64Array)batch.Column(2);
+                    var squares = (Int64Array)batch.Column(3);
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        FlightScanData.CheckNumbers(
+                            ++rows,
+                            ids.GetValue(i)!.Value,
+                            doubled.GetValue(i)!.Value,
+                            negatives.GetValue(i)!.Value,
+                            squares.GetValue(i)!.Value
+                        );
+                    }
+                }
+                else
+                {
+                    var values = (StringArray)batch.Column(1);
+                    for (int i = 0; i < batch.Length; i++)
+                    {
+                        _scan.CheckText(++rows, ids.GetValue(i)!.Value, values.GetString(i));
+                    }
                 }
             }
         }
-
-        return checksum;
+        return _scan.CheckCount(rows);
     }
 
     [GlobalCleanup]

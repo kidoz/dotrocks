@@ -95,15 +95,16 @@ timeout — it will retire the connection rather than block for the rest of a hu
 | Surface | Full ADO.NET, EF Core, Dapper | Async ADO.NET, raw `RecordBatch`, EF Core via its `DbConnection` |
 | Best for | General queries, writes, anything portable | Wide analytical scans where decode cost dominates |
 
-The MySQL protocol is the default and works everywhere. Arrow Flight SQL avoids per-value text
-parsing and is the faster path for large analytical reads, at the cost of a server-side
-configuration requirement and an experimental client surface — see
-[Arrow Flight SQL](arrow-flight-sql.md).
+Start with the native SQL driver. For a large numeric scan, try consuming Arrow record
+batches directly. A batch exposes typed columns, so an application can read integers
+without parsing text or requesting a separate object for each value. The Flight ADO.NET
+adapter still visits individual rows, and calling `GetString` on either transport still
+creates .NET strings. For wide text that you can process in chunks, also measure native
+`SequentialAccess`.
 
-Note that StarRocks' own guidance is that client-side parsing usually costs more than reading
-the bytes. If you switch transports for throughput, measure with your own schema: a result set
-dominated by strings or `DECIMAL` benefits far less than one dominated by numerics, because
-those values decode through the same text path on either transport.
+Compare all three paths on your deployment with the
+[transport benchmark](arrow-flight-sql.md#compare-transport-throughput). Row count,
+column types, server execution time and network conditions all affect the result.
 
 ## What DotRocks deliberately does not offer
 
